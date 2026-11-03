@@ -110,6 +110,7 @@ function buildstandardembed(authorUser, messageContent, colorHex, footerText = n
   if (imageUrl) embed.setImage(imageUrl);
   return embed;
 }
+
 function buildconfigembed(titleText, descriptionText, colorHex, footerText = null) {
   const embed = new EmbedBuilder()
     .setColor(colorHex)
@@ -181,8 +182,10 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       GatewayIntentBits.DirectMessages,
       GatewayIntentBits.MessageContent,
       GatewayIntentBits.GuildMembers,
+      GatewayIntentBits.GuildMessageReactions,
+      GatewayIntentBits.DirectMessageReactions,
     ],
-    partials: [Partials.Channel, Partials.Message],
+    partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
   });
 
   const activetickets = new Map();
@@ -823,8 +826,43 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         await usage('messages', 'no custom messages currently saved.');
         return true;
       }
-      const list = snap.docs.map((d) => `• **${d.id.replace(`${guildId}_`, '')}**: ${d.data().instruction}`).join('\n');
-      await usage('saved messages', list);
+
+      const allMessages = snap.docs.map((d) => `• **${d.id.replace(`${guildId}_`, '')}**`);
+
+      const pageSize = 15;
+      const totalPages = Math.ceil(allMessages.length / pageSize);
+      let currentPage = 0;
+
+      const getPagePayload = (page, disableAll = false) => {
+        const start = page * pageSize;
+        const pageItems = allMessages.slice(start, start + pageSize).join('\n');
+        const embed = buildconfigembed(
+          'saved messages',
+          `${pageItems}\n\n*page ${page + 1} of ${totalPages}*`,
+          settings.colors.alert
+        );
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('prev_page').setLabel('←').setStyle(ButtonStyle.Primary).setDisabled(disableAll || page === 0),
+          new ButtonBuilder().setCustomId('next_page').setLabel('→').setStyle(ButtonStyle.Primary).setDisabled(disableAll || page === totalPages - 1)
+        );
+        return { embeds: [embed], components: totalPages > 1 ? [row] : [] };
+      };
+
+      const response = await message.reply(getPagePayload(currentPage)).catch(() => null);
+      if (!response || totalPages <= 1) return true;
+
+      const collector = response.createMessageComponentCollector({ componentType: ComponentType.Button, time: 120000 });
+      collector.on('collect', async (i) => {
+        if (i.user.id !== message.author.id) {
+          return i.reply({ content: 'you cannot use these controls.', flags: MessageFlags.Ephemeral }).catch(() => null);
+        }
+        if (i.customId === 'prev_page' && currentPage > 0) currentPage--;
+        else if (i.customId === 'next_page' && currentPage < totalPages - 1) currentPage++;
+        await i.update(getPagePayload(currentPage)).catch(() => null);
+      });
+      collector.on('end', async () => {
+        await response.edit(getPagePayload(currentPage, true)).catch(() => null);
+      });
       return true;
     }
 
@@ -855,6 +893,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       await message.delete().catch(() => null);
       return true;
     }
+
     if (command === 'viewmessage' || command === 'preview') {
       const name = args[0]?.toLowerCase();
       if (!name) return usage('viewmessage error', `usage: \`${p}viewmessage <message_name>\``);
@@ -881,6 +920,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
       return message.channel.send({ embeds: [previewEmbed] });
     }
+
     if (command === 'edit') {
       const targetMsgId = args[0];
       const newText = args.slice(1).join(' ');
@@ -1388,6 +1428,59 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     });
   }
 
+  const handleReactionSync = async (reaction, user) => {
+    if (stopped || user.bot) return;
+
+    if (reaction.partial) {
+      try { await reaction.fetch(); } catch { return; }
+    }
+    if (reaction.message.partial) {
+      try { await reaction.message.fetch(); } catch { return; }
+    }
+
+    const messageId = reaction.message.id;
+    const emoji = reaction.emoji;
+
+    if (reaction.message.guild && reaction.message.guild.id === guildId) {
+      const recordDoc = await db.collection('messagerecord').doc(messageId).get();
+      if (!recordDoc.exists) return;
+
+      const data = recordDoc.data();
+      const targetUser = await client.users.fetch(data.userid).catch(() => null);
+      if (!targetUser) return;
+
+      const dmChannel = await targetUser.createDM().catch(() => null);
+      if (!dmChannel) return;
+
+      const dmMsg = await dmChannel.messages.fetch(data.dmmessageid).catch(() => null);
+      if (dmMsg) {
+        await dmMsg.react(emoji).catch(() => null);
+      }
+    } 
+    else if (!reaction.message.guild) {
+      const recordSnap = await db.collection('messagerecord')
+        .where('userid', '==', user.id)
+        .where('dmmessageid', '==', messageId)
+        .get();
+
+      if (recordSnap.empty) return;
+
+      for (const doc of recordSnap.docs) {
+        const data = doc.data();
+        const guild = client.guilds.cache.get(guildId) || await client.guilds.fetch(guildId).catch(() => null);
+        if (!guild) continue;
+
+        const ticketChannel = await guild.channels.fetch(data.channelid).catch(() => null);
+        if (!ticketChannel) continue;
+
+        const ticketMsg = await ticketChannel.messages.fetch(data.ticketmessageid).catch(() => null);
+        if (ticketMsg) {
+          await ticketMsg.react(emoji).catch(() => null);
+        }
+      }
+    }
+  };
+
   const onMessageCreate = async (message) => {
     try {
       await onMessage(message);
@@ -1411,6 +1504,30 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
   client.on(Events.MessageCreate, onMessageCreate);
   client.on(Events.InteractionCreate, onInteractionCreate);
+  client.on(Events.MessageReactionAdd, handleReactionSync);
+  
+  client.on(Events.MessageReactionRemove, async (reaction, user) => {
+    if (stopped || user.bot) return;
+    if (reaction.partial) { try { await reaction.fetch(); } catch { return; } }
+    if (reaction.message.partial) { try { await reaction.message.fetch(); } catch { return; } }
+
+    const messageId = reaction.message.id;
+    const emoji = reaction.emoji;
+
+    if (reaction.message.guild && reaction.message.guild.id === guildId) {
+      const recordDoc = await db.collection('messagerecord').doc(messageId).get();
+      if (!recordDoc.exists) return;
+      const data = recordDoc.data();
+      const targetUser = await client.users.fetch(data.userid).catch(() => null);
+      const dmChannel = await targetUser?.createDM().catch(() => null);
+      const dmMsg = await dmChannel?.messages.fetch(data.dmmessageid).catch(() => null);
+      
+      const botReaction = dmMsg?.reactions.cache.find(r => r.emoji.name === emoji.name || r.emoji.id === emoji.id);
+      const existingUserReaction = botReaction?.users.cache.get(client.user.id);
+      if (existingUserReaction) await botReaction.users.remove(client.user.id).catch(() => null);
+    }
+  });
+
   client.on('error', onClientError);
 
   function start(token) {
@@ -1448,6 +1565,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     stopped = true;
     client.off(Events.MessageCreate, onMessageCreate);
     client.off(Events.InteractionCreate, onInteractionCreate);
+    client.off(Events.MessageReactionAdd, handleReactionSync);
     client.off('error', onClientError);
     for (const t of scheduledCloses.values()) clearTimeout(t);
     scheduledCloses.clear();
