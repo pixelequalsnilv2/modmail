@@ -110,13 +110,21 @@ function buildstandardembed(authorUser, messageContent, colorHex, footerText = n
   if (imageUrl) embed.setImage(imageUrl);
   return embed;
 }
-
-function buildconfigembed(titleText, descriptionText, colorHex) {
-  return new EmbedBuilder()
+function buildconfigembed(titleText, descriptionText, colorHex, footerText = null) {
+  const embed = new EmbedBuilder()
     .setColor(colorHex)
-    .setTitle(titleText ? titleText.toLowerCase() : null)
     .setDescription(descriptionText ? descriptionText : '\u200B')
     .setTimestamp();
+
+  if (titleText) {
+    embed.setTitle(titleText.toLowerCase());
+  }
+
+  if (footerText) {
+    embed.setFooter({ text: footerText.toLowerCase() });
+  }
+
+  return embed;
 }
 
 async function extractmessagecontent(message, stripCommand = false) {
@@ -865,12 +873,13 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       template = template.trim();
 
       const previewEmbed = buildconfigembed(
-        `preview: ${name}`, 
+        ``, 
         template || '*there is no readable content in this message*', 
-        settings.colors.alert
+        settings.colors.alert,
+        `preview: ${template}`
       );
 
-      return message.reply({ embeds: [previewEmbed] });
+      return message.send({ embeds: [previewEmbed] });
     }
     if (command === 'edit') {
       const targetMsgId = args[0];
