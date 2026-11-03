@@ -876,7 +876,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         ``, 
         template || '*there is no readable content in this message*', 
         settings.colors.alert,
-        `preview: ${template}`
+        `preview: ${name}`
       );
 
       return message.channel.send({ embeds: [previewEmbed] });
