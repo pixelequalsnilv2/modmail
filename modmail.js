@@ -879,7 +879,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         `preview: ${template}`
       );
 
-      return message.send({ embeds: [previewEmbed] });
+      return message.channel.send({ embeds: [previewEmbed] });
     }
     if (command === 'edit') {
       const targetMsgId = args[0];
