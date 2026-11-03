@@ -847,7 +847,31 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       await message.delete().catch(() => null);
       return true;
     }
+    if (command === 'viewmessage' || command === 'preview') {
+      const name = args[0]?.toLowerCase();
+      if (!name) return usage('viewmessage error', `usage: \`${p}viewmessage <message_name>\``);
 
+      const msgDoc = await db.collection('messages').doc(`${guildId}_${name}`).get();
+      if (!msgDoc.exists) return usage('viewmessage error', `message **${name}** does not exist.`);
+
+      let template = msgDoc.data().instruction;
+
+      template = template.replace(/-role\s+\d{17,19}/gi, '');
+      template = template.replace(/-removerole\s+\d{17,19}/gi, '');
+      template = template.replace(/-category(?:\s+\d{17,19})?/gi, '');
+      template = template.replace(/-scheduleclose\s+\d+m?/gi, '');
+      template = template.replace(/-close/gi, '');
+
+      template = template.trim();
+
+      const previewEmbed = buildconfigembed(
+        `preview: ${name}`, 
+        template || '*there is no readable content in this message*', 
+        settings.colors.alert
+      );
+
+      return message.reply({ embeds: [previewEmbed] });
+    }
     if (command === 'edit') {
       const targetMsgId = args[0];
       const newText = args.slice(1).join(' ');
