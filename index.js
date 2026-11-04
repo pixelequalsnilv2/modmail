@@ -15,6 +15,7 @@ const {
 const { initializeApp, cert } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
 const { createModmailInstance, statusCommandJSON } = require('./modmail');
+const { startDashboardApi } = require('./dashboard-api');
 
 const serviceAccount = require('./serviceaccountkey.json');
 initializeApp({ credential: cert(serviceAccount) });
@@ -457,6 +458,7 @@ control.on(Events.InteractionCreate, async (i) => {
   });
 
   await reconcileAll();
+  startDashboardApi({ db, running });
   db.collection('whitelist').onSnapshot((snap) => snap.docChanges().forEach((c) => reconcile(c.doc.id)));
   db.collection('blacklist').onSnapshot(() => reconcileAll());
 
