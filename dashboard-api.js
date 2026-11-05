@@ -118,10 +118,11 @@ function startDashboardApi({ db, running, support = null, port }) {
   const clientFor = (id) => instanceFor(id)?.client ?? null;
 
   const listenPort = port || Number(process.env.DASHBOARD_PORT) || 3001;
-  const origins = (process.env.DASHBOARD_ORIGIN || 'http://localhost:5173')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+ const origins = (process.env.DASHBOARD_ORIGIN || 'https://modmail.online,http://localhost:5173')
+  .split(',')
+  .map((s) => s.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+  console.log('[dashboard] allowed origins:', origins);
 
   const app = express();
   app.use(cors({ origin: origins }));
