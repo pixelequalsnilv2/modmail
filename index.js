@@ -1,5 +1,8 @@
 require('dotenv').config();
 const crypto = require('crypto');
+const fs = require('fs');
+const { spawn } = require('child_process');
+const { bin: cloudflaredBin, install: installCloudflared } = require('cloudflared');
 const {
   Client,
   Events,
@@ -63,6 +66,61 @@ const busy = new Set();
 const lastStartAttempt = new Map();
 
 let supportInstance = null;
+
+/* ---------------- cloudflare tunnel (permanent api link) ---------------- */
+// runs `cloudflared tunnel run` as a child process using TUNNEL_TOKEN, so the dashboard api
+// is reachable at the public hostname set in the cloudflare dashboard (e.g. https://api.iluvkay.space).
+// the token is passed through the environment so it never shows up in the console.
+
+let tunnelProc = null;
+let tunnelStopping = false;
+let tunnelRestartTimer = null;
+
+async function startTunnel() {
+  const token = (process.env.TUNNEL_TOKEN || '').trim();
+  if (!token) return console.warn('[tunnel] TUNNEL_TOKEN is not set, skipping');
+  if (tunnelStopping || tunnelProc) return;
+
+  try {
+    if (!fs.existsSync(cloudflaredBin)) {
+      console.log('[tunnel] downloading cloudflared...');
+      await installCloudflared(cloudflaredBin);
+    }
+  } catch (err) {
+    return console.error('[tunnel] could not get cloudflared:', err.message);
+  }
+
+  tunnelProc = spawn(cloudflaredBin, ['tunnel', '--no-autoupdate', 'run'], {
+    env: { ...process.env, TUNNEL_TOKEN: token },
+    stdio: 'inherit',
+  });
+
+  tunnelProc.on('error', (err) => {
+    console.error('[tunnel] failed to launch:', err.message);
+  });
+
+  tunnelProc.on('exit', (code) => {
+    tunnelProc = null;
+    if (tunnelStopping) return;
+    console.warn(`[tunnel] exited (${code}), restarting in 5s`);
+    tunnelRestartTimer = setTimeout(() => {
+      tunnelRestartTimer = null;
+      startTunnel();
+    }, 5000);
+  });
+}
+
+function stopTunnel() {
+  tunnelStopping = true;
+  if (tunnelRestartTimer) clearTimeout(tunnelRestartTimer);
+  if (tunnelProc) {
+    try {
+      tunnelProc.kill();
+    } catch {}
+  }
+}
+
+/* ---------------- control bot ---------------- */
 
 const control = new Client({
   intents: [
@@ -475,6 +533,10 @@ control.on(Events.InteractionCreate, async (i) => {
         }
       : null,
   });
+
+  // expose the dashboard api on the permanent cloudflare tunnel hostname
+  startTunnel().catch((err) => console.error('[tunnel] startup error:', err));
+
   db.collection('whitelist').onSnapshot((snap) => snap.docChanges().forEach((c) => reconcile(c.doc.id)));
   db.collection('blacklist').onSnapshot(() => reconcileAll());
 
@@ -486,6 +548,7 @@ control.on(Events.InteractionCreate, async (i) => {
 
 async function shutdown() {
   console.log('shutting down...');
+  stopTunnel();
   await Promise.all([...running.keys()].map((id) => stopTenant(id)));
   if (supportInstance) await supportInstance.stop();
   await control.destroy();

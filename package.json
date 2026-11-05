@@ -7,6 +7,7 @@
   },
   "dependencies": {
     "@octokit/rest": "^20.1.2",
+    "cloudflared": "^0.7.3",
     "cors": "^2.8.6",
     "discord.js": "^14.27.0",
     "dotenv": "^16.6.1",
