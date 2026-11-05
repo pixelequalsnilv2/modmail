@@ -9,6 +9,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
+const { createModmailInstance } = require('./modmail');
 
 const DISCORD_API = 'https://discord.com/api/v10';
 const ADMINISTRATOR = 0x8n;
@@ -19,16 +20,103 @@ const MANAGE_GUILD = 0x20n;
 const LIFETIME_THRESHOLD = 4102444800;
 
 const DISCORD_CACHE_MS = 60 * 1000;
-const SETTINGS_FIELDS = {
-  prefix: { max: 5, allowSpaces: false },
-  openmessage: { max: 2000, allowSpaces: true },
-  closemessage: { max: 2000, allowSpaces: true },
+// mirrors defaultsettings in modmail.js so the form shows what the bot really uses
+const DEFAULTS = {
+  prefix: '?',
+  presence: 'dm for help',
+  status: 'dnd',
+  openmessage: 'your ticket has been created. a staff member will respond shortly.',
+  closemessage: 'your ticket has been closed. if you need further assistance, feel free to send another message.',
+  blockmessage: 'you are currently blocked from using modmail.',
+  subscribemessage: 'you have **subscribed to** notifications for this ticket.',
+  unsubscribemessage: 'you have **unsubscribed from** notifications for this ticket.',
+  scheduledclosemessage: 'this thread is scheduled to close',
+  closeschedulingmessage: 'scheduled close is cancelled',
+  confirmemoji: '\u2705',
+  notsentemoji: '\u274c',
+  modcategoryid: '',
+  modroleid: '',
+  modmaillogchannelid: '',
+  imagelogchannelid: '',
+  staffroles: [],
+  colors: { mod: 0xba68c8, user: 0x64b5f6, alert: 0xbac0e6 },
 };
+
+// type: text (required text) | emoji (text, may be empty) | enum | id (snowflake, may be empty) | idlist
+const SETTINGS_FIELDS = {
+  prefix: { type: 'text', max: 5, allowSpaces: false },
+  presence: { type: 'text', max: 128, allowSpaces: true },
+  status: { type: 'enum', values: ['online', 'idle', 'dnd'] },
+  openmessage: { type: 'text', max: 2000, allowSpaces: true },
+  closemessage: { type: 'text', max: 2000, allowSpaces: true },
+  blockmessage: { type: 'text', max: 2000, allowSpaces: true },
+  subscribemessage: { type: 'text', max: 2000, allowSpaces: true },
+  unsubscribemessage: { type: 'text', max: 2000, allowSpaces: true },
+  scheduledclosemessage: { type: 'text', max: 2000, allowSpaces: true },
+  closeschedulingmessage: { type: 'text', max: 2000, allowSpaces: true },
+  confirmemoji: { type: 'emoji', max: 64 },
+  notsentemoji: { type: 'emoji', max: 64 },
+  modcategoryid: { type: 'id' },
+  modroleid: { type: 'id' },
+  modmaillogchannelid: { type: 'id' },
+  imagelogchannelid: { type: 'id' },
+  staffroles: { type: 'idlist', max: 25 },
+};
+const COLOR_KEYS = ['mod', 'user', 'alert'];
+
+const colorToHex = (n) => `#${(Number(n) >>> 0).toString(16).padStart(6, '0').slice(-6)}`;
+const hexToColor = (h) => parseInt(String(h).replace('#', ''), 16);
+const isHex = (v) => typeof v === 'string' && /^#?[0-9a-f]{6}$/i.test(v.trim());
+
+// discord user ids allowed to use the whitelist / blacklist panel (checked server-side on every request).
+// override with DASHBOARD_ADMIN_IDS=id1,id2 in .env
+const ADMIN_IDS = new Set(
+  (process.env.DASHBOARD_ADMIN_IDS || '1112485774345113671')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+
+// same format as encrypt() in index.js (aes-256-gcm, iv:tag:data in base64) so the bot can decrypt it
+function encryptToken(plain) {
+  const key = Buffer.from(process.env.ENCRYPTION_KEY || '', 'hex');
+  if (key.length !== 32) throw new Error('ENCRYPTION_KEY must be 64 hex chars (32 bytes).');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return [iv, tag, enc].map((b) => b.toString('base64')).join(':');
+}
+
+// reverse of encryptToken, used to restart a customer bot from the dashboard
+function decryptToken(payload) {
+  const key = Buffer.from(process.env.ENCRYPTION_KEY || '', 'hex');
+  if (key.length !== 32) throw new Error('ENCRYPTION_KEY must be 64 hex chars (32 bytes).');
+  const [iv, tag, enc] = payload.split(':').map((p) => Buffer.from(p, 'base64'));
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+}
+
+// names the bot already uses as commands. a saved message with one of these names would never run.
+const RESERVED_NAMES = new Set([
+  'reply', 'r', 'close', 'edit', 'delete', 'rename', 'category', 'transfer', 'sub', 'subscribe',
+  'viewmessage', 'preview', 'contact', 'log', 'logs', 'block', 'unblock', 'setcategory', 'setprefix',
+  'status', 'config', 'message', 'messages', 'listmessages', 'removemessage', 'deletemessage', 'title',
+]);
+const NAME_OK = /^[^\s/\\]{1,64}$/;
 
 const unixNow = () => Math.floor(Date.now() / 1000);
 const isSnowflake = (v) => /^\d{17,20}$/.test(String(v));
 
-function startDashboardApi({ db, running, port }) {
+function startDashboardApi({ db, running, support = null, port }) {
+  // the main (support) server runs on the control bot and has no whitelist doc, so it is treated as a lifetime license
+  const SUPPORT_ID = String(support?.guildId || process.env.SUPPORT_GUILD_ID || '').trim();
+  const isSupport = (id) => Boolean(SUPPORT_ID) && id === SUPPORT_ID;
+  const supportLicense = () => ({ guildid: SUPPORT_ID, ownerid: '', lifetime: true, expiresat: LIFETIME_THRESHOLD, status: 'active' });
+  const instanceFor = (id) => (isSupport(id) ? support?.instance ?? null : running.get(id)?.instance ?? null);
+  const clientFor = (id) => instanceFor(id)?.client ?? null;
+
   const listenPort = port || Number(process.env.DASHBOARD_PORT) || 3001;
   const origins = (process.env.DASHBOARD_ORIGIN || 'http://localhost:5173')
     .split(',')
@@ -125,7 +213,7 @@ function startDashboardApi({ db, running, port }) {
       status = 'error';
     }
 
-    return { status, lifetime, expiresat, online: running.has(id) };
+    return { status, lifetime, expiresat, online: isSupport(id) ? Boolean(support?.instance) : running.has(id) };
   }
 
   // finds every whitelisted server this discord user may see:
@@ -144,6 +232,12 @@ function startDashboardApi({ db, running, port }) {
 
     const owned = await db.collection('whitelist').where('ownerid', '==', user.id).get();
     owned.forEach((s) => licenses.set(s.id, normalize(s.id, s.data())));
+
+    // the main server behaves like a whitelisted one for the people who manage it (and panel admins)
+    if (SUPPORT_ID && !licenses.has(SUPPORT_ID)) {
+      const guild = guildById.get(SUPPORT_ID);
+      if ((guild && canManage(guild)) || (await isPanelAdmin(user.id))) licenses.set(SUPPORT_ID, supportLicense());
+    }
 
     return { licenses, guildById };
   }
@@ -183,7 +277,7 @@ function startDashboardApi({ db, running, port }) {
             id,
             name: guild?.name || `server ${id.slice(0, 6)}`,
             icon: guild?.icon ? `https://cdn.discordapp.com/icons/${id}/${guild.icon}.png?size=128` : null,
-            role: lic.ownerid === user.id ? 'license owner' : 'server manager',
+            role: isSupport(id) ? 'main server' : lic.ownerid === user.id ? 'license owner' : 'server manager',
             openTickets,
             ...view,
           };
@@ -198,6 +292,8 @@ function startDashboardApi({ db, running, port }) {
           username: user.username,
           displayName: user.global_name || user.username,
           avatarUrl: avatarUrl(user),
+          isAdmin: await isPanelAdmin(user.id),
+          isPrimary: ADMIN_IDS.has(user.id),
         },
         servers,
         serverTime: now,
@@ -215,11 +311,14 @@ function startDashboardApi({ db, running, port }) {
 
     try {
       const snap = await db.collection('whitelist').doc(id).get();
-      if (!snap.exists) return res.status(404).json({ error: 'that server is not whitelisted' });
+      if (!snap.exists && !isSupport(id)) return res.status(404).json({ error: 'that server is not whitelisted' });
 
-      const lic = normalize(id, snap.data());
+      const lic = snap.exists ? normalize(id, snap.data()) : supportLicense();
       const guild = req.discord.guilds.find((g) => g.id === id);
-      const allowed = lic.ownerid === req.discord.user.id || (guild && canManage(guild));
+      const allowed =
+        (lic.ownerid && lic.ownerid === req.discord.user.id) ||
+        (guild && canManage(guild)) ||
+        (isSupport(id) && (await isPanelAdmin(req.discord.user.id)));
       if (!allowed) return res.status(403).json({ error: 'you do not manage this server' });
 
       const blacklist = await loadBlacklistedIds(new Map([[id, lic]]));
@@ -236,8 +335,17 @@ function startDashboardApi({ db, running, port }) {
       const snap = await db.collection('settings').doc(req.license.id).get();
       const data = snap.exists ? snap.data() : {};
       const out = {};
-      Object.keys(SETTINGS_FIELDS).forEach((k) => {
-        out[k] = typeof data[k] === 'string' ? data[k] : '';
+      for (const [key, rule] of Object.entries(SETTINGS_FIELDS)) {
+        if (rule.type === 'idlist') {
+          out[key] = Array.isArray(data[key]) ? data[key].map(String) : [];
+        } else {
+          out[key] = typeof data[key] === 'string' ? data[key] : DEFAULTS[key];
+        }
+      }
+      out.colors = {};
+      COLOR_KEYS.forEach((k) => {
+        const n = data.colors?.[k];
+        out.colors[k] = colorToHex(typeof n === 'number' ? n : DEFAULTS.colors[k]);
       });
       res.json(out);
     } catch (err) {
@@ -252,26 +360,1395 @@ function startDashboardApi({ db, running, port }) {
       return res.status(403).json({ error: `settings are locked while the license is ${status}` });
     }
 
+    const body = req.body || {};
     const patch = {};
+    const bad = (msg) => res.status(400).json({ error: msg });
+
     for (const [key, rule] of Object.entries(SETTINGS_FIELDS)) {
-      if (req.body?.[key] === undefined) continue;
-      const value = req.body[key];
-      if (typeof value !== 'string') return res.status(400).json({ error: `${key} must be text` });
+      if (body[key] === undefined) continue;
+      const value = body[key];
+
+      if (rule.type === 'idlist') {
+        if (!Array.isArray(value)) return bad(`${key} must be a list`);
+        const ids = [...new Set(value.map((v) => String(v).trim()).filter(Boolean))];
+        if (ids.length > rule.max) return bad(`${key} has too many entries (max ${rule.max})`);
+        if (!ids.every(isSnowflake)) return bad(`${key} must only contain discord ids`);
+        patch[key] = ids;
+        continue;
+      }
+
+      if (typeof value !== 'string') return bad(`${key} must be text`);
       const trimmed = value.trim();
-      if (!trimmed) return res.status(400).json({ error: `${key} cannot be empty` });
-      if (trimmed.length > rule.max) return res.status(400).json({ error: `${key} is too long (max ${rule.max})` });
-      if (!rule.allowSpaces && /\s/.test(trimmed)) return res.status(400).json({ error: `${key} cannot contain spaces` });
-      patch[key] = trimmed;
+
+      if (rule.type === 'id') {
+        if (trimmed && !isSnowflake(trimmed)) return bad(`${key} must be a discord id`);
+        patch[key] = trimmed;
+      } else if (rule.type === 'enum') {
+        if (!rule.values.includes(trimmed)) return bad(`${key} must be one of: ${rule.values.join(', ')}`);
+        patch[key] = trimmed;
+      } else if (rule.type === 'emoji') {
+        if (trimmed.length > rule.max) return bad(`${key} is too long`);
+        if (/\s/.test(trimmed)) return bad(`${key} cannot contain spaces`);
+        patch[key] = trimmed; // empty is allowed and turns the reaction off
+      } else {
+        if (!trimmed) return bad(`${key} cannot be empty`);
+        if (trimmed.length > rule.max) return bad(`${key} is too long (max ${rule.max})`);
+        if (!rule.allowSpaces && /\s/.test(trimmed)) return bad(`${key} cannot contain spaces`);
+        patch[key] = trimmed;
+      }
     }
 
-    if (Object.keys(patch).length === 0) return res.status(400).json({ error: 'nothing to save' });
+    if (body.colors !== undefined) {
+      if (typeof body.colors !== 'object' || body.colors === null) return bad('colors must be an object');
+      const colors = {};
+      for (const k of COLOR_KEYS) {
+        if (body.colors[k] === undefined) continue;
+        if (!isHex(body.colors[k])) return bad(`${k} color must be a hex code like #ba68c8`);
+        colors[k] = hexToColor(body.colors[k]);
+      }
+      if (Object.keys(colors).length) patch.colors = colors; // merge:true keeps untouched colors
+    }
+
+    if (Object.keys(patch).length === 0) return bad('nothing to save');
+    if (patch.status !== undefined || patch.presence !== undefined) patch.presenceset = true;
 
     try {
+      const before = (await db.collection('settings').doc(req.license.id).get()).data() || {};
       await db.collection('settings').doc(req.license.id).set({ ...patch, updatedat: new Date() }, { merge: true });
+      const show = (v) => (Array.isArray(v) ? v.join(', ') : String(v ?? '')).slice(0, 80);
+      const changes = [];
+      for (const [key, value] of Object.entries(patch)) {
+        if (key === 'colors' || key === 'presenceset') continue;
+        const old = typeof before[key] === 'string' || Array.isArray(before[key]) ? before[key] : DEFAULTS[key];
+        if (show(old) !== show(value)) changes.push({ field: key, from: show(old), to: show(value) });
+      }
+      if (patch.colors) {
+        for (const [k, n] of Object.entries(patch.colors)) {
+          const old = typeof before.colors?.[k] === 'number' ? before.colors[k] : DEFAULTS.colors[k];
+          if (old !== n) changes.push({ field: `colors.${k}`, from: colorToHex(old), to: colorToHex(n) });
+        }
+      }
+      if (changes.length) logAction(req.license.id, req, 'settings', `${changes.length} setting${changes.length === 1 ? '' : 's'} changed`, changes);
       res.json({ ok: true, saved: patch });
     } catch (err) {
       console.error('[dashboard] settings write failed:', err);
       res.status(500).json({ error: 'could not save settings' });
+    }
+  });
+
+  /* ---------------- admin panel: whitelist / blacklist ---------------- */
+
+  async function adminOnly(req, res, next) {
+    try {
+      if (!(await isPanelAdmin(req.discord.user.id))) return res.status(403).json({ error: 'not authorised' });
+      next();
+    } catch (err) {
+      console.error('[dashboard] admin check failed:', err.message);
+      res.status(500).json({ error: 'could not check access' });
+    }
+  }
+
+  // only the admins from .env (DASHBOARD_ADMIN_IDS) can add or remove other panel users
+  function primaryOnly(req, res, next) {
+    if (!ADMIN_IDS.has(req.discord.user.id)) return res.status(403).json({ error: 'only primary admins can do that' });
+    next();
+  }
+
+  // calls discord as a bot (used to validate a customer's token, never stored or logged)
+  async function discordAsBot(path, token) {
+    const r = await fetch(`${DISCORD_API}${path}`, { headers: { Authorization: `Bot ${token}` } });
+    if (!r.ok) {
+      const err = new Error(`discord ${r.status}`);
+      err.status = r.status;
+      throw err;
+    }
+    return r.json();
+  }
+
+  const toUnix = (ts) => (ts && typeof ts.toMillis === 'function' ? Math.floor(ts.toMillis() / 1000) : null);
+
+  function checkExpires(value) {
+    const expires = Number(value);
+    if (!Number.isInteger(expires) || expires <= 0) return 'expires must be a unix timestamp in seconds';
+    if (expires > 1e11) return 'expires looks like milliseconds, use unix seconds';
+    if (expires <= unixNow()) return 'expires is in the past';
+    return null;
+  }
+
+  // never returns tokenenc
+  app.get('/api/admin/overview', auth, adminOnly, async (_req, res) => {
+    try {
+      const [wl, bl] = await Promise.all([db.collection('whitelist').get(), db.collection('blacklist').get()]);
+      const blacklistIds = new Set(bl.docs.map((d) => d.id));
+      const now = unixNow();
+
+      const whitelist = wl.docs
+        .map((d) => {
+          const lic = normalize(d.id, d.data());
+          return {
+            guildid: d.id,
+            name: clientFor(d.id)?.guilds?.cache?.get(d.id)?.name ?? null,
+            ownerid: lic.ownerid,
+            botid: lic.botid || null,
+            lasterror: lic.lasterror || null,
+            ...licenseView(d.id, lic, blacklistIds, now),
+          };
+        })
+        .sort((a, b) => a.expiresat - b.expiresat);
+
+      const blacklist = bl.docs.map((d) => {
+        const x = d.data();
+        return { id: d.id, type: x.type || 'guild', reason: x.reason || '', addedby: x.addedby || null, addedat: toUnix(x.addedat) };
+      });
+
+      res.json({ whitelist, blacklist, serverTime: now });
+    } catch (err) {
+      console.error('[dashboard] admin overview failed:', err);
+      res.status(500).json({ error: 'could not load the panel' });
+    }
+  });
+
+  app.post('/api/admin/whitelist', auth, adminOnly, async (req, res) => {
+    const bad = (msg) => res.status(400).json({ error: msg });
+    const guildId = String(req.body?.guildId ?? '').trim();
+    const ownerId = String(req.body?.ownerId ?? '').trim();
+    const token = String(req.body?.token ?? '').trim();
+
+    if (!isSnowflake(guildId) || !isSnowflake(ownerId)) return bad('guild id and user id must be valid discord ids');
+    if (!token) return bad('bot token is required');
+    const expiresError = checkExpires(req.body?.expires);
+    if (expiresError) return bad(expiresError);
+    const expires = Number(req.body.expires);
+
+    const support = (process.env.SUPPORT_GUILD_ID || '').trim();
+    if (support && guildId === support) return bad('that is your support server, it already runs on the control bot');
+
+    try {
+      const [g, o] = await db.getAll(db.collection('blacklist').doc(guildId), db.collection('blacklist').doc(ownerId));
+      if (g.exists || o.exists) return bad('that server or owner is blacklisted');
+
+      let me;
+      try {
+        me = await discordAsBot('/users/@me', token);
+      } catch {
+        return bad('that bot token is invalid');
+      }
+
+      let ownerUser;
+      try {
+        ownerUser = await discordAsBot(`/users/${ownerId}`, token);
+      } catch {
+        return bad('that user id is not a real user. make sure you copied the user id');
+      }
+
+      let warning = null;
+      try {
+        await discordAsBot(`/guilds/${guildId}`, token);
+      } catch {
+        warning = 'that bot is not in the server yet. it must be invited before it can run.';
+      }
+
+      const ref = db.collection('whitelist').doc(guildId);
+      const existing = await ref.get();
+      await ref.set({
+        guildid: guildId,
+        ownerid: ownerId,
+        tokenenc: encryptToken(token),
+        botid: me.id,
+        expiresat: expires,
+        status: 'active',
+        renewalnoticefor: null,
+        expirynoticefor: null,
+        lasterror: null,
+        addedby: req.discord.user.id,
+        createdat: existing.exists ? existing.data().createdat ?? new Date() : new Date(),
+        updatedat: new Date(),
+      });
+
+      audit(req, 'whitelist', `added ${guildId} (owner ${ownerId}, expires ${expires})`);
+      res.json({ ok: true, botName: me.username, botId: me.id, ownerName: ownerUser.username, warning });
+    } catch (err) {
+      console.error('[dashboard] whitelist failed:', err.message);
+      res.status(500).json({ error: 'could not whitelist that server' });
+    }
+  });
+
+  app.put('/api/admin/whitelist/:id/expires', auth, adminOnly, async (req, res) => {
+    const id = req.params.id;
+    if (!isSnowflake(id)) return res.status(400).json({ error: 'invalid server id' });
+    const expiresError = checkExpires(req.body?.expires);
+    if (expiresError) return res.status(400).json({ error: expiresError });
+
+    try {
+      const ref = db.collection('whitelist').doc(id);
+      if (!(await ref.get()).exists) return res.status(404).json({ error: 'that server is not whitelisted' });
+      await ref.set(
+        {
+          expiresat: Number(req.body.expires),
+          status: 'active',
+          renewalnoticefor: null,
+          expirynoticefor: null,
+          renewalnoticeforfailed: null,
+          expirynoticeforfailed: null,
+          updatedat: new Date(),
+        },
+        { merge: true }
+      );
+      audit(req, 'extend', `${id} now expires ${req.body.expires}`);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] extend failed:', err.message);
+      res.status(500).json({ error: 'could not update the expiry' });
+    }
+  });
+
+  app.delete('/api/admin/whitelist/:id', auth, adminOnly, async (req, res) => {
+    const id = req.params.id;
+    if (!isSnowflake(id)) return res.status(400).json({ error: 'invalid server id' });
+    try {
+      const ref = db.collection('whitelist').doc(id);
+      if (!(await ref.get()).exists) return res.status(404).json({ error: 'that server is not whitelisted' });
+      await ref.delete();
+      audit(req, 'unwhitelist', `removed ${id}`);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] unwhitelist failed:', err.message);
+      res.status(500).json({ error: 'could not remove that server' });
+    }
+  });
+
+  app.post('/api/admin/blacklist', auth, adminOnly, async (req, res) => {
+    const id = String(req.body?.id ?? '').trim();
+    const type = req.body?.type;
+    const reason = String(req.body?.reason ?? '').trim().slice(0, 300) || 'no reason given';
+    if (!isSnowflake(id)) return res.status(400).json({ error: 'id must be a valid discord id' });
+    if (type !== 'guild' && type !== 'user') return res.status(400).json({ error: 'type must be server or user' });
+    if (await isPanelAdmin(id)) return res.status(400).json({ error: 'you cannot blacklist a panel admin' });
+
+    try {
+      await db.collection('blacklist').doc(id).set({ type, reason, addedby: req.discord.user.id, addedat: new Date() });
+      audit(req, 'blacklist', `${type} ${id}: ${reason}`);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] blacklist failed:', err.message);
+      res.status(500).json({ error: 'could not blacklist that id' });
+    }
+  });
+
+  app.delete('/api/admin/blacklist/:id', auth, adminOnly, async (req, res) => {
+    const id = req.params.id;
+    if (!isSnowflake(id)) return res.status(400).json({ error: 'invalid id' });
+    try {
+      const ref = db.collection('blacklist').doc(id);
+      if (!(await ref.get()).exists) return res.status(404).json({ error: 'that id is not blacklisted' });
+      await ref.delete();
+      audit(req, 'unblacklist', `removed ${id}`);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] unblacklist failed:', err.message);
+      res.status(500).json({ error: 'could not remove that id' });
+    }
+  });
+
+  /* ---------------- ticket logs (private, read through the api) ---------------- */
+  // transcripts live in a private github repo. the browser never talks to github: it asks this api,
+  // which checks the user manages the ticket's server and then reads the file with GITHUB_TOKEN.
+
+  // loads one ticket's log after making sure this user may see it
+  async function readLogFor(req, ticketId) {
+    const ticketSnap = await db.collection('tickets').doc(ticketId).get();
+    if (!ticketSnap.exists) return { status: 404, error: 'ticket not found' };
+
+    const guildId = String(ticketSnap.data().guildid || '');
+    const isAdmin = await isPanelAdmin(req.discord.user.id);
+    if (!isAdmin) {
+      const guild = req.discord.guilds.find((g) => g.id === guildId);
+      const licSnap = await db.collection('whitelist').doc(guildId).get();
+      const isLicenseOwner = licSnap.exists && normalize(guildId, licSnap.data()).ownerid === req.discord.user.id;
+      if (!isLicenseOwner && !(guild && canManage(guild))) return { status: 403, error: 'you do not manage this server' };
+      if (licSnap.exists) {
+        const lic = normalize(guildId, licSnap.data());
+        const blacklist = await loadBlacklistedIds(new Map([[guildId, lic]]));
+        if (licenseView(guildId, lic, blacklist, unixNow()).status === 'blacklisted') {
+          return { status: 403, error: 'this server is blacklisted' };
+        }
+      }
+    }
+
+    const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
+    if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) return { status: 503, error: 'log storage is not configured' };
+
+    const branch = process.env.GITHUB_BRANCH || 'main';
+    const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/logs/${ticketId}.mdx?ref=${encodeURIComponent(branch)}`;
+    const gh = await fetch(url, {
+      headers: {
+        Accept: 'application/vnd.github.raw+json',
+        Authorization: `Bearer ${GITHUB_TOKEN}`,
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'modmail-dashboard',
+      },
+    });
+    if (gh.status === 404) return { status: 404, error: 'no transcript was saved for this ticket' };
+    if (!gh.ok) {
+      console.error(`[dashboard] github log read failed: ${gh.status}`);
+      return { status: 502, error: 'could not load the transcript' };
+    }
+    return { status: 200, content: await gh.text(), guildId };
+  }
+
+  // resolves discord ids to name + avatar with the control bot token (cached so repeat loads are instant)
+  const userCache = new Map(); // id -> { at, value | null }
+  const USER_HIT_MS = 6 * 60 * 60 * 1000;
+  const USER_MISS_MS = 10 * 60 * 1000;
+
+  async function resolveUsers(ids) {
+    const out = new Map();
+    const todo = [];
+    for (const id of ids) {
+      const hit = userCache.get(id);
+      if (hit && Date.now() - hit.at < (hit.value ? USER_HIT_MS : USER_MISS_MS)) {
+        if (hit.value) out.set(id, hit.value);
+      } else {
+        todo.push(id);
+      }
+    }
+
+    const token = (process.env.CONTROL_BOT_TOKEN || '').trim();
+    if (token && todo.length) {
+      let rateLimited = false;
+      const queue = [...todo];
+      await Promise.all(
+        Array.from({ length: 5 }, async () => {
+          while (queue.length && !rateLimited) {
+            const id = queue.shift();
+            try {
+              const u = await discordAsBot(`/users/${id}`, token);
+              const value = { username: u.username, displayName: u.global_name || u.username, avatarUrl: avatarUrl(u) };
+              userCache.set(id, { at: Date.now(), value });
+              out.set(id, value);
+            } catch (err) {
+              if (err.status === 429) rateLimited = true; // leave the rest unresolved, they fall back to their id
+              else if (err.status === 404) userCache.set(id, { at: Date.now(), value: null });
+            }
+          }
+        })
+      );
+    }
+
+    if (userCache.size > 5000) userCache.clear();
+    return out;
+  }
+
+  // closed tickets of one server, grouped by user (newest activity first), tickets newest first
+  app.get('/api/servers/:id/logs', auth, serverAccess, async (req, res) => {
+    try {
+      const snap = await db
+        .collection('tickets')
+        .where('guildid', '==', req.license.id)
+        .where('status', '==', 'closed')
+        .get();
+
+      const tickets = snap.docs
+        .map((d) => {
+          const x = d.data();
+          const createdat = toUnix(x.createdat);
+          const closedat = toUnix(x.closedat);
+          return { id: d.id, userid: String(x.userid || ''), createdat, closedat, at: closedat || createdat || 0 };
+        })
+        .sort((a, b) => b.at - a.at)
+        .slice(0, 500);
+
+      const byUser = new Map();
+      for (const t of tickets) {
+        if (!byUser.has(t.userid)) byUser.set(t.userid, []);
+        byUser.get(t.userid).push({ id: t.id, createdat: t.createdat, closedat: t.closedat });
+      }
+
+      const profiles = await resolveUsers([...byUser.keys()].filter(isSnowflake));
+
+      // tickets are already newest first, so a user's first ticket is their newest and Map order is newest first
+      const users = [...byUser.entries()].map(([id, list]) => {
+        const p = profiles.get(id);
+        return {
+          id,
+          username: p?.username ?? null,
+          displayName: p?.displayName ?? null,
+          avatarUrl: p?.avatarUrl ?? (isSnowflake(id) ? avatarUrl({ id }) : null),
+          tickets: list,
+        };
+      });
+
+      res.json({ users, total: tickets.length });
+    } catch (err) {
+      console.error('[dashboard] log list failed:', err.message);
+      res.status(500).json({ error: 'could not load ticket logs' });
+    }
+  });
+
+  app.get('/api/logs/:ticketId', auth, async (req, res) => {
+    const ticketId = req.params.ticketId;
+    if (!isSnowflake(ticketId)) return res.status(400).json({ error: 'invalid ticket id' });
+    try {
+      const out = await readLogFor(req, ticketId);
+      if (out.status !== 200) return res.status(out.status).json({ error: out.error });
+      res.json({ id: ticketId, guildid: out.guildId, content: out.content });
+    } catch (err) {
+      console.error('[dashboard] log read failed:', err.message);
+      res.status(500).json({ error: 'could not load the transcript' });
+    }
+  });
+
+  /* ---------------- per-server pages: messages, blocklist, restart ---------------- */
+
+  // blocks writes while a license is expired or blacklisted, same as settings
+  function writable(req, res, next) {
+    const { status } = req.license.view;
+    if (status === 'expired' || status === 'blacklisted') {
+      return res.status(403).json({ error: `locked while the license is ${status}` });
+    }
+    next();
+  }
+
+  // saved messages (the same docs ?message creates: messages/{guildId}_{name})
+  app.get('/api/servers/:id/messages', auth, serverAccess, async (req, res) => {
+    const id = req.license.id;
+    try {
+      const [snap, settingsSnap] = await Promise.all([
+        db.collection('messages').where('guildid', '==', id).get(),
+        db.collection('settings').doc(id).get(),
+      ]);
+      const messages = snap.docs
+        .map((d) => {
+          const x = d.data();
+          return {
+            name: d.id.slice(id.length + 1),
+            instruction: typeof x.instruction === 'string' ? x.instruction : '',
+            createdby: x.createdby || null,
+            updatedat: toUnix(x.updatedat),
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const prefix = settingsSnap.exists && typeof settingsSnap.data().prefix === 'string' ? settingsSnap.data().prefix : DEFAULTS.prefix;
+      res.json({ messages, prefix });
+    } catch (err) {
+      console.error('[dashboard] messages read failed:', err.message);
+      res.status(500).json({ error: 'could not load messages' });
+    }
+  });
+
+  app.put('/api/servers/:id/messages/:name', auth, serverAccess, writable, async (req, res) => {
+    const id = req.license.id;
+    const name = String(req.params.name || '').toLowerCase();
+    if (!NAME_OK.test(name)) return res.status(400).json({ error: 'name must be 1-64 characters with no spaces or slashes' });
+    const instruction = typeof req.body?.instruction === 'string' ? req.body.instruction.trim() : '';
+    if (!instruction) return res.status(400).json({ error: 'message cannot be empty' });
+    if (instruction.length > 2000) return res.status(400).json({ error: 'message is too long (max 2000)' });
+
+    try {
+      const ref = db.collection('messages').doc(`${id}_${name}`);
+      const snap = await ref.get();
+      if (!snap.exists && RESERVED_NAMES.has(name)) {
+        return res.status(400).json({ error: `"${name}" is a built-in command, pick another name` });
+      }
+      const data = { guildid: id, instruction, updatedat: new Date() };
+      if (!snap.exists) data.createdby = req.discord.user.id;
+      await ref.set(data, { merge: true });
+      const prev = snap.exists ? String(snap.data().instruction || '') : '';
+      logAction(
+        id,
+        req,
+        snap.exists ? 'message edited' : 'message created',
+        name,
+        snap.exists && prev !== instruction ? [{ field: 'text', from: prev.slice(0, 100), to: instruction.slice(0, 100) }] : []
+      );
+      res.json({ ok: true, created: !snap.exists });
+    } catch (err) {
+      console.error('[dashboard] message save failed:', err.message);
+      res.status(500).json({ error: 'could not save that message' });
+    }
+  });
+
+  app.delete('/api/servers/:id/messages/:name', auth, serverAccess, writable, async (req, res) => {
+    const name = String(req.params.name || '').toLowerCase();
+    if (!NAME_OK.test(name)) return res.status(400).json({ error: 'invalid name' });
+    try {
+      const ref = db.collection('messages').doc(`${req.license.id}_${name}`);
+      if (!(await ref.get()).exists) return res.status(404).json({ error: 'that message does not exist' });
+      await ref.delete();
+      logAction(req.license.id, req, 'message deleted', name);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] message delete failed:', err.message);
+      res.status(500).json({ error: 'could not delete that message' });
+    }
+  });
+
+  // titles (the same docs ?title creates: titles/{guildId}_{name}).
+  // typing a title as the first word in a ticket runs its target, with no prefix needed.
+  app.get('/api/servers/:id/titles', auth, serverAccess, async (req, res) => {
+    const id = req.license.id;
+    try {
+      const [snap, msgSnap, settingsSnap] = await Promise.all([
+        db.collection('titles').where('guildid', '==', id).get(),
+        db.collection('messages').where('guildid', '==', id).get(),
+        db.collection('settings').doc(id).get(),
+      ]);
+      const titles = snap.docs
+        .map((d) => {
+          const x = d.data();
+          return {
+            name: d.id.slice(id.length + 1),
+            target: typeof x.target === 'string' ? x.target : '',
+            createdby: x.createdby || null,
+            updatedat: toUnix(x.updatedat),
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const messages = msgSnap.docs.map((d) => d.id.slice(id.length + 1)).sort();
+      const prefix = settingsSnap.exists && typeof settingsSnap.data().prefix === 'string' ? settingsSnap.data().prefix : DEFAULTS.prefix;
+      res.json({ titles, messages, prefix });
+    } catch (err) {
+      console.error('[dashboard] titles read failed:', err.message);
+      res.status(500).json({ error: 'could not load titles' });
+    }
+  });
+
+  app.put('/api/servers/:id/titles/:name', auth, serverAccess, writable, async (req, res) => {
+    const id = req.license.id;
+    const name = String(req.params.name || '').toLowerCase();
+    if (!NAME_OK.test(name)) return res.status(400).json({ error: 'name must be 1-64 characters with no spaces or slashes' });
+
+    try {
+      const settingsSnap = await db.collection('settings').doc(id).get();
+      const prefix = settingsSnap.exists && typeof settingsSnap.data().prefix === 'string' ? settingsSnap.data().prefix : DEFAULTS.prefix;
+
+      // the bot adds the prefix itself, so a typed prefix would break the command
+      let target = String(req.body?.target ?? '').replace(/\s+/g, ' ').trim();
+      if (prefix && target.startsWith(prefix)) target = target.slice(prefix.length).trim();
+      if (target.startsWith(';')) target = target.slice(1).trim();
+      if (!target) return res.status(400).json({ error: 'target cannot be empty' });
+      if (target.length > 200) return res.status(400).json({ error: 'target is too long (max 200)' });
+
+      const ref = db.collection('titles').doc(`${id}_${name}`);
+      const snap = await ref.get();
+      const data = { guildid: id, target, updatedat: new Date() };
+      if (!snap.exists) data.createdby = req.discord.user.id;
+      await ref.set(data, { merge: true });
+      const prevTarget = snap.exists ? String(snap.data().target || '') : '';
+      logAction(
+        id,
+        req,
+        snap.exists ? 'title edited' : 'title created',
+        `${name} → ${target}`.slice(0, 200),
+        snap.exists && prevTarget !== target ? [{ field: 'runs', from: prevTarget.slice(0, 100), to: target.slice(0, 100) }] : []
+      );
+      res.json({ ok: true, created: !snap.exists, target });
+    } catch (err) {
+      console.error('[dashboard] title save failed:', err.message);
+      res.status(500).json({ error: 'could not save that title' });
+    }
+  });
+
+  app.delete('/api/servers/:id/titles/:name', auth, serverAccess, writable, async (req, res) => {
+    const name = String(req.params.name || '').toLowerCase();
+    if (!NAME_OK.test(name)) return res.status(400).json({ error: 'invalid name' });
+    try {
+      const ref = db.collection('titles').doc(`${req.license.id}_${name}`);
+      if (!(await ref.get()).exists) return res.status(404).json({ error: 'that title does not exist' });
+      await ref.delete();
+      logAction(req.license.id, req, 'title deleted', name);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] title delete failed:', err.message);
+      res.status(500).json({ error: 'could not delete that title' });
+    }
+  });
+
+  // blocklist (the same docs ?block creates: blocks/{guildId}_{userId})
+  const profileOf = (profiles, id) => {
+    const p = profiles.get(id);
+    return {
+      id,
+      username: p?.username ?? null,
+      displayName: p?.displayName ?? null,
+      avatarUrl: p?.avatarUrl ?? (isSnowflake(id) ? avatarUrl({ id }) : null),
+    };
+  };
+
+  app.get('/api/servers/:id/blocklist', auth, serverAccess, async (req, res) => {
+    const id = req.license.id;
+    try {
+      const snap = await db.collection('blocks').where('guildid', '==', id).get();
+      const rows = snap.docs.map((d) => {
+        const x = d.data();
+        return {
+          userid: String(x.userid || d.id.slice(id.length + 1)),
+          blockedby: x.blockedby ? String(x.blockedby) : null,
+          blockedat: toUnix(x.blockedat),
+        };
+      });
+      const profiles = await resolveUsers([...new Set(rows.flatMap((r) => [r.userid, r.blockedby]).filter((v) => v && isSnowflake(v)))]);
+      const entries = rows
+        .sort((a, b) => (b.blockedat || 0) - (a.blockedat || 0))
+        .map((r) => ({
+          user: profileOf(profiles, r.userid),
+          blockedby: r.blockedby ? profileOf(profiles, r.blockedby) : null,
+          blockedat: r.blockedat,
+        }));
+      res.json({ entries });
+    } catch (err) {
+      console.error('[dashboard] blocklist read failed:', err.message);
+      res.status(500).json({ error: 'could not load the blocklist' });
+    }
+  });
+
+  app.post('/api/servers/:id/blocklist', auth, serverAccess, writable, async (req, res) => {
+    const id = req.license.id;
+    const userId = String(req.body?.userId ?? '').trim();
+    if (!isSnowflake(userId)) return res.status(400).json({ error: 'that is not a valid discord user id' });
+    if (userId === req.discord.user.id) return res.status(400).json({ error: 'you cannot block yourself' });
+    try {
+      await db.collection('blocks').doc(`${id}_${userId}`).set({
+        guildid: id,
+        userid: userId,
+        blockedby: req.discord.user.id,
+        blockedat: new Date(),
+      });
+      const profiles = await resolveUsers([userId]);
+      logAction(id, req, 'user blocked', profiles.get(userId)?.displayName ? `${profiles.get(userId).displayName} (${userId})` : userId);
+      res.json({ ok: true, user: profileOf(profiles, userId) });
+    } catch (err) {
+      console.error('[dashboard] block failed:', err.message);
+      res.status(500).json({ error: 'could not block that user' });
+    }
+  });
+
+  app.delete('/api/servers/:id/blocklist/:userId', auth, serverAccess, writable, async (req, res) => {
+    const userId = req.params.userId;
+    if (!isSnowflake(userId)) return res.status(400).json({ error: 'invalid user id' });
+    try {
+      const ref = db.collection('blocks').doc(`${req.license.id}_${userId}`);
+      if (!(await ref.get()).exists) return res.status(404).json({ error: 'that user is not blocked' });
+      await ref.delete();
+      logAction(req.license.id, req, 'user unblocked', userId);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] unblock failed:', err.message);
+      res.status(500).json({ error: 'could not unblock that user' });
+    }
+  });
+
+  // restart a customer bot. claims the slot in `running` before starting so the license tick
+  // in index.js never launches a second copy while this one is logging in.
+  const restarting = new Set();
+  const lastRestart = new Map();
+  const RESTART_COOLDOWN_MS = 30 * 1000;
+
+  // stops and restarts one bot. returns { ok: true } or { ok: false, status, error }
+  async function restartBot(id, lic, byId) {
+    // the main server shares the control bot's connection, so only its modmail handlers are restarted
+    if (isSupport(id)) {
+      if (!support) return { ok: false, status: 503, error: 'restarting the main server needs the updated index.js' };
+      try {
+        if (support.instance) await support.instance.stop().catch(() => {});
+        support.instance = createModmailInstance({ db, guildId: id, client: support.client });
+        await support.instance.start();
+        recordEvent(id, 'restart', byId);
+        return { ok: true };
+      } catch (err) {
+        const msg = String(err.message).slice(0, 200);
+        console.error(`[dashboard] main server restart failed: ${msg}`);
+        recordEvent(id, 'restart_failed', byId, msg);
+        return { ok: false, status: 502, error: `the bot failed to start: ${msg}` };
+      }
+    }
+
+    let token;
+    try {
+      token = decryptToken(lic.tokenenc);
+    } catch {
+      return { ok: false, status: 500, error: 'the saved bot token could not be read, contact the bot owner' };
+    }
+
+    const old = running.get(id);
+    if (old) await old.instance.stop().catch((e) => console.warn(`[dashboard] stop failed for ${id}: ${e.message}`));
+
+    const instance = createModmailInstance({ db, guildId: id });
+    running.set(id, { instance, tokenenc: lic.tokenenc });
+    try {
+      await instance.start(token);
+      await db.collection('whitelist').doc(id).set({ status: 'active', lasterror: null, updatedat: new Date() }, { merge: true });
+      console.log(`[dashboard] restarted modmail for guild ${id}`);
+      recordEvent(id, 'restart', byId);
+      return { ok: true };
+    } catch (err) {
+      running.delete(id);
+      await instance.stop().catch(() => {});
+      const msg = String(err.message).slice(0, 200);
+      console.error(`[dashboard] restart failed for ${id}: ${msg}`);
+      await db.collection('whitelist').doc(id).set({ status: 'error', lasterror: msg, updatedat: new Date() }, { merge: true });
+      recordEvent(id, 'restart_failed', byId, msg);
+      return { ok: false, status: 502, error: `the bot failed to start: ${msg}` };
+    }
+  }
+
+  app.post('/api/servers/:id/restart', auth, serverAccess, writable, async (req, res) => {
+    const id = req.license.id;
+    if (restarting.has(id)) return res.status(409).json({ error: 'this bot is already restarting' });
+
+    const wait = RESTART_COOLDOWN_MS - (Date.now() - (lastRestart.get(id) || 0));
+    if (wait > 0) return res.status(429).json({ error: `wait ${Math.ceil(wait / 1000)}s before restarting again` });
+
+    restarting.add(id);
+    lastRestart.set(id, Date.now());
+    try {
+      const r = await restartBot(id, req.license.lic, req.discord.user.id);
+      logAction(id, req, r.ok ? 'bot restarted' : 'restart failed', r.ok ? '' : r.error);
+      if (r.ok) return res.json({ ok: true });
+      res.status(r.status).json({ error: r.error });
+    } catch (err) {
+      console.error('[dashboard] restart error:', err);
+      res.status(500).json({ error: 'could not restart the bot' });
+    } finally {
+      restarting.delete(id);
+    }
+  });
+
+  /* ---------------- status page ---------------- */
+
+  // restart history, kept in firestore so it survives api restarts (statusevents/{auto id})
+  async function recordEvent(guildId, type, by, detail = null) {
+    try {
+      await db.collection('statusevents').add({ guildid: guildId, type, by: by || null, detail, at: new Date() });
+    } catch (err) {
+      console.warn(`[dashboard] could not record ${type} for ${guildId}: ${err.message}`);
+    }
+  }
+
+  const svc = (id, name, status, latencyMs, detail) => ({ id, name, status, latencyMs, detail });
+  const SLOW_MS = 1500;
+
+  async function timedFetch(url, options = {}) {
+    const t = Date.now();
+    const res = await fetch(url, { ...options, signal: AbortSignal.timeout(5000) });
+    return { res, ms: Date.now() - t };
+  }
+
+  async function checkDiscordApi() {
+    try {
+      const { res, ms } = await timedFetch(`${DISCORD_API}/gateway`);
+      if (!res.ok) return svc('discord-api', 'discord api', res.status >= 500 ? 'down' : 'degraded', ms, `responded with http ${res.status}`);
+      return svc('discord-api', 'discord api', ms > SLOW_MS ? 'degraded' : 'operational', ms, ms > SLOW_MS ? 'slow responses' : 'responding normally');
+    } catch {
+      return svc('discord-api', 'discord api', 'down', null, 'could not reach discord');
+    }
+  }
+
+  async function checkDatabase() {
+    const t = Date.now();
+    try {
+      await Promise.race([
+        db.collection('whitelist').limit(1).get(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000)),
+      ]);
+      const ms = Date.now() - t;
+      return svc('database', 'database', ms > SLOW_MS ? 'degraded' : 'operational', ms, ms > SLOW_MS ? 'slow responses' : 'responding normally');
+    } catch (err) {
+      return svc('database', 'database', 'down', null, err.message === 'timeout' ? 'timed out' : 'could not read from firestore');
+    }
+  }
+
+  async function checkLogStorage() {
+    const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
+    if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) return svc('logs', 'log storage', 'unconfigured', null, 'not configured');
+    try {
+      const { res, ms } = await timedFetch(`https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}`, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${GITHUB_TOKEN}`,
+          'User-Agent': 'modmail-dashboard',
+        },
+      });
+      if (res.ok) return svc('logs', 'log storage', ms > SLOW_MS ? 'degraded' : 'operational', ms, ms > SLOW_MS ? 'slow responses' : 'transcripts available');
+      if (res.status === 401 || res.status === 403 || res.status === 404) {
+        return svc('logs', 'log storage', 'down', ms, 'the github token cannot access the log repo');
+      }
+      return svc('logs', 'log storage', 'degraded', ms, `github responded with http ${res.status}`);
+    } catch {
+      return svc('logs', 'log storage', 'down', null, 'could not reach github');
+    }
+  }
+
+  // aggregate only, so one customer cannot see how many other bots are running
+  function checkGateway() {
+    const clients = [...running.values()].map((r) => r.instance?.client).filter(Boolean);
+    if (support?.instance?.client) clients.push(support.instance.client);
+    if (clients.length === 0) return svc('gateway', 'discord gateway', 'operational', null, 'no bots running');
+    const ready = clients.filter((c) => c.ws?.status === 0);
+    const pings = ready.map((c) => c.ws.ping).filter((n) => n >= 0);
+    const avg = pings.length ? Math.round(pings.reduce((a, b) => a + b, 0) / pings.length) : null;
+    if (ready.length === 0) return svc('gateway', 'discord gateway', 'down', null, 'no bots are connected');
+    if (ready.length < clients.length) return svc('gateway', 'discord gateway', 'degraded', avg, 'some bots are reconnecting');
+    return svc('gateway', 'discord gateway', avg !== null && avg > 800 ? 'degraded' : 'operational', avg, 'all bots connected');
+  }
+
+  // collapses several checks into one brief row (worst status wins)
+  function combine(id, name, list) {
+    const live = list.filter((x) => x.status !== 'unconfigured' && x.status !== 'unknown');
+    const order = { operational: 0, degraded: 1, down: 2 };
+    const worst = live.reduce((w, x) => (order[x.status] > order[w] ? x.status : w), 'operational');
+    const latency = live.find((x) => x.latencyMs != null)?.latencyMs ?? null;
+    return svc(id, name, worst, latency, '');
+  }
+
+  // shared by every viewer and cached briefly so the status page cannot hammer discord / github
+  const serviceCache = { at: 0, value: null, pending: null };
+  async function checkServices() {
+    if (serviceCache.value && Date.now() - serviceCache.at < 15 * 1000) return serviceCache.value;
+    if (serviceCache.pending) return serviceCache.pending;
+    serviceCache.pending = Promise.all([checkDiscordApi(), checkDatabase(), checkLogStorage()])
+      .then(([api, database, logs]) => {
+        const value = [
+          combine('discord', 'discord', [api, checkGateway()]),
+          combine('storage', 'storage', [database, logs]),
+        ];
+        serviceCache.value = value;
+        serviceCache.at = Date.now();
+        return value;
+      })
+      .finally(() => {
+        serviceCache.pending = null;
+      });
+    return serviceCache.pending;
+  }
+
+  app.get('/api/status', auth, async (req, res) => {
+    try {
+      const [services, { licenses, guildById }] = await Promise.all([checkServices(), accessibleLicenses(req.discord)]);
+      const blacklist = await loadBlacklistedIds(licenses);
+      const now = unixNow();
+      const entries = [...licenses.entries()];
+
+      const eventSnaps = await Promise.all(
+        entries.map(([id]) => db.collection('statusevents').where('guildid', '==', id).get().catch(() => null))
+      );
+      const eventsByGuild = entries.map(([, ], i) =>
+        (eventSnaps[i]?.docs ?? [])
+          .map((d) => {
+            const x = d.data();
+            return { type: x.type, by: x.by ? String(x.by) : null, detail: x.detail || null, at: toUnix(x.at) };
+          })
+          .sort((a, b) => (b.at || 0) - (a.at || 0))
+          .slice(0, 8)
+      );
+
+      const byIds = new Set(eventsByGuild.flat().map((e) => e.by).filter((v) => v && isSnowflake(v)));
+      const profiles = byIds.size ? await resolveUsers([...byIds]) : new Map();
+
+      const bots = entries.map(([id, lic], i) => {
+        const view = licenseView(id, lic, blacklist, now);
+        const guild = guildById.get(id);
+        const run = instanceFor(id);
+        const client = run?.client;
+        const connected = Boolean(client && client.ws?.status === 0);
+        const ping = connected && client.ws.ping >= 0 ? Math.round(client.ws.ping) : null;
+
+        let state;
+        if (restarting.has(id)) state = 'restarting';
+        else if (view.status === 'expired' || view.status === 'blacklisted') state = 'stopped';
+        else if (!run) state = 'down';
+        else if (!connected || (ping !== null && ping > 800)) state = 'degraded';
+        else state = 'operational';
+
+        return {
+          id,
+          name: guild?.name || `server ${id.slice(0, 6)}`,
+          icon: guild?.icon ? `https://cdn.discordapp.com/icons/${id}/${guild.icon}.png?size=128` : null,
+          license: view.status,
+          state,
+          connected,
+          ping,
+          uptime: connected && client.uptime ? Math.floor(client.uptime / 1000) : null,
+          startedat: client?.readyAt ? Math.floor(client.readyAt.getTime() / 1000) : null,
+          botTag: client?.user?.tag ?? null,
+          lasterror: lic.lasterror || null,
+          events: eventsByGuild[i].map((e) => ({
+            type: e.type,
+            at: e.at,
+            detail: e.detail,
+            byName: e.by === req.discord.user.id ? 'you' : profiles.get(e.by)?.displayName ?? null,
+          })),
+        };
+      });
+      bots.sort((a, b) => a.name.localeCompare(b.name));
+
+      res.json({ services, bots, apiUptime: Math.floor(process.uptime()), serverTime: now });
+    } catch (err) {
+      console.error('[dashboard] /api/status failed:', err);
+      res.status(500).json({ error: 'could not load status' });
+    }
+  });
+
+  /* ---------------- license keys ---------------- */
+  // keys/{CODE}: { code, duration (seconds), maxuses, uses, redeemedby: [{ userid, guildid, at }], note, createdby, createdat }
+
+  const KEY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0 O 1 I, so keys are easy to read out
+  const MAX_DURATION = 10 * 365 * 24 * 3600;
+  const httpError = (status, message) => Object.assign(new Error(message), { status });
+
+  function makeKey() {
+    const part = () => Array.from({ length: 4 }, () => KEY_ALPHABET[crypto.randomInt(KEY_ALPHABET.length)]).join('');
+    return `${part()}-${part()}-${part()}`;
+  }
+
+  // accepts "abcd efgh ijkl", "abcd-efgh-ijkl", "ABCDEFGHIJKL"... returns XXXX-XXXX-XXXX or null
+  function normalizeKey(input) {
+    const raw = String(input ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (raw.length !== 12) return null;
+    return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8)}`;
+  }
+
+  app.post('/api/admin/keys', auth, adminOnly, async (req, res) => {
+    const bad = (msg) => res.status(400).json({ error: msg });
+    const count = Number(req.body?.count);
+    const uses = Number(req.body?.uses);
+    const duration = Number(req.body?.duration);
+    const note = String(req.body?.note ?? '').trim().slice(0, 60);
+
+    if (!Number.isInteger(count) || count < 1 || count > 100) return bad('amount must be between 1 and 100');
+    if (!Number.isInteger(uses) || uses < 1 || uses > 1000) return bad('uses must be between 1 and 1000');
+    if (!Number.isInteger(duration) || duration < 3600) return bad('time must be at least 1 hour');
+    if (duration > MAX_DURATION) return bad('time cannot be more than 10 years');
+
+    try {
+      const created = [];
+      for (let i = 0; i < count; i += 1) {
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const code = makeKey();
+          try {
+            await db.collection('keys').doc(code).create({
+              code,
+              duration,
+              maxuses: uses,
+              uses: 0,
+              redeemedby: [],
+              note,
+              createdby: req.discord.user.id,
+              createdat: new Date(),
+            });
+            created.push(code);
+            break;
+          } catch (err) {
+            if (err.code !== 6) throw err; // 6 = already exists, try a new code
+          }
+        }
+      }
+      audit(req, 'keys generated', `${created.length} key(s), ${duration}s each, ${uses} use(s)${note ? `, note: ${note}` : ''}`);
+      res.json({ ok: true, keys: created, duration, uses });
+    } catch (err) {
+      console.error('[dashboard] key generation failed:', err.message);
+      res.status(500).json({ error: 'could not generate keys' });
+    }
+  });
+
+  app.get('/api/admin/keys', auth, adminOnly, async (_req, res) => {
+    try {
+      const snap = await db.collection('keys').get();
+      const keys = snap.docs
+        .map((d) => {
+          const x = d.data();
+          return {
+            code: d.id,
+            duration: x.duration || 0,
+            maxuses: x.maxuses || 1,
+            uses: x.uses || 0,
+            note: x.note || '',
+            createdat: toUnix(x.createdat),
+            redemptions: (x.redeemedby || []).map((r) => ({
+              userid: String(r.userid),
+              guildid: String(r.guildid),
+              at: toUnix(r.at),
+            })),
+          };
+        })
+        .sort((a, b) => (b.createdat || 0) - (a.createdat || 0))
+        .slice(0, 1000);
+      res.json({ keys });
+    } catch (err) {
+      console.error('[dashboard] key list failed:', err.message);
+      res.status(500).json({ error: 'could not load keys' });
+    }
+  });
+
+  app.delete('/api/admin/keys/:code', auth, adminOnly, async (req, res) => {
+    const code = normalizeKey(req.params.code);
+    if (!code) return res.status(400).json({ error: 'invalid key' });
+    try {
+      const ref = db.collection('keys').doc(code);
+      if (!(await ref.get()).exists) return res.status(404).json({ error: 'that key does not exist' });
+      await ref.delete();
+      audit(req, 'key revoked', `${code.slice(0, 4)}-****`);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] key delete failed:', err.message);
+      res.status(500).json({ error: 'could not delete that key' });
+    }
+  });
+
+  // a user can only try 10 keys a minute, so keys cannot be brute forced
+  const redeemAttempts = new Map(); // userId -> { count, resetAt }
+  function redeemLimited(userId) {
+    const now = Date.now();
+    if (redeemAttempts.size > 5000) redeemAttempts.clear();
+    const entry = redeemAttempts.get(userId);
+    if (!entry || entry.resetAt < now) {
+      redeemAttempts.set(userId, { count: 1, resetAt: now + 60 * 1000 });
+      return false;
+    }
+    entry.count += 1;
+    return entry.count > 10;
+  }
+
+  app.post('/api/keys/redeem', auth, async (req, res) => {
+    const { user, guilds } = req.discord;
+    if (redeemLimited(user.id)) return res.status(429).json({ error: 'too many attempts, wait a minute and try again' });
+
+    const code = normalizeKey(req.body?.key);
+    const serverId = String(req.body?.serverId ?? '').trim();
+    if (!code) return res.status(400).json({ error: 'keys look like XXXX-XXXX-XXXX' });
+    if (!isSnowflake(serverId)) return res.status(400).json({ error: 'choose a server first' });
+
+    try {
+      const keyRef = db.collection('keys').doc(code);
+      const licRef = db.collection('whitelist').doc(serverId);
+
+      const result = await db.runTransaction(async (tx) => {
+        const keySnap = await tx.get(keyRef);
+        if (!keySnap.exists) throw httpError(404, 'that key is not valid');
+        const key = keySnap.data();
+        const redeemedby = Array.isArray(key.redeemedby) ? key.redeemedby : [];
+        if ((key.uses || 0) >= (key.maxuses || 1)) throw httpError(410, 'that key has already been used up');
+        if (redeemedby.some((r) => String(r.userid) === user.id)) throw httpError(409, 'you have already redeemed this key');
+
+        const licSnap = await tx.get(licRef);
+        if (!licSnap.exists) throw httpError(404, 'that server is not whitelisted');
+        const lic = normalize(serverId, licSnap.data());
+        const guild = guilds.find((g) => g.id === serverId);
+        if (lic.ownerid !== user.id && !(guild && canManage(guild))) throw httpError(403, 'you do not manage this server');
+
+        const [bg, bo] = await Promise.all([
+          tx.get(db.collection('blacklist').doc(serverId)),
+          tx.get(db.collection('blacklist').doc(lic.ownerid || '0')),
+        ]);
+        if (bg.exists || bo.exists || lic.status === 'blacklisted') throw httpError(403, 'this server is blacklisted');
+
+        const current = Number(lic.expiresat) || 0;
+        if (lic.lifetime === true || current >= LIFETIME_THRESHOLD) {
+          throw httpError(400, 'this server already has a lifetime license');
+        }
+
+        const now = unixNow();
+        const expiresat = Math.max(current, now) + Number(key.duration);
+
+        tx.update(keyRef, {
+          uses: (key.uses || 0) + 1,
+          redeemedby: [...redeemedby, { userid: user.id, guildid: serverId, at: new Date() }],
+        });
+        tx.set(
+          licRef,
+          {
+            expiresat,
+            status: 'active',
+            renewalnoticefor: null,
+            expirynoticefor: null,
+            renewalnoticeforfailed: null,
+            expirynoticeforfailed: null,
+            updatedat: new Date(),
+          },
+          { merge: true }
+        );
+        return { added: Number(key.duration), expiresat };
+      });
+
+      console.log(`[dashboard] key ${code.slice(0, 4)}-**** redeemed by ${user.id} for guild ${serverId}`);
+      logAction(serverId, req, 'key redeemed', `added ${Math.round(result.added / 86400)} day(s)`);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err.status) return res.status(err.status).json({ error: err.message });
+      console.error('[dashboard] redeem failed:', err.message);
+      res.status(500).json({ error: 'could not redeem that key' });
+    }
+  });
+
+  /* ---------------- owner panel: access, audit log, broadcast, restart all ---------------- */
+
+  // panel users added from the website (panelaccess/{userId}); cached briefly so admin checks stay cheap
+  const accessCache = { at: 0, ids: new Set() };
+  async function dynamicAdminIds() {
+    if (Date.now() - accessCache.at < 15 * 1000) return accessCache.ids;
+    const snap = await db.collection('panelaccess').get();
+    accessCache.ids = new Set(snap.docs.map((d) => d.id));
+    accessCache.at = Date.now();
+    return accessCache.ids;
+  }
+  async function isPanelAdmin(userId) {
+    if (ADMIN_IDS.has(userId)) return true;
+    try {
+      return (await dynamicAdminIds()).has(userId);
+    } catch (err) {
+      console.warn('[dashboard] could not read panel access:', err.message);
+      return false;
+    }
+  }
+
+  // every owner panel action is written here (auditlog/{auto id}). never put tokens or full keys in `detail`.
+  async function audit(req, action, detail = '') {
+    try {
+      await db.collection('auditlog').add({
+        at: new Date(),
+        actor: req.discord.user.id,
+        action,
+        detail: String(detail).slice(0, 300),
+      });
+    } catch (err) {
+      console.warn(`[dashboard] could not write audit log (${action}): ${err.message}`);
+    }
+  }
+
+  app.get('/api/admin/access', auth, adminOnly, async (req, res) => {
+    try {
+      const snap = await db.collection('panelaccess').get();
+      const rows = snap.docs.map((d) => ({
+        userid: d.id,
+        addedby: d.data().addedby ? String(d.data().addedby) : null,
+        addedat: toUnix(d.data().addedat),
+      }));
+      const ids = [...new Set([...ADMIN_IDS, ...rows.flatMap((r) => [r.userid, r.addedby])].filter((v) => v && isSnowflake(v)))];
+      const profiles = await resolveUsers(ids);
+      res.json({
+        canManage: ADMIN_IDS.has(req.discord.user.id),
+        primary: [...ADMIN_IDS].map((id) => profileOf(profiles, id)),
+        users: rows
+          .sort((a, b) => (b.addedat || 0) - (a.addedat || 0))
+          .map((r) => ({ user: profileOf(profiles, r.userid), addedby: r.addedby ? profileOf(profiles, r.addedby) : null, addedat: r.addedat })),
+      });
+    } catch (err) {
+      console.error('[dashboard] access list failed:', err.message);
+      res.status(500).json({ error: 'could not load panel access' });
+    }
+  });
+
+  app.post('/api/admin/access', auth, adminOnly, primaryOnly, async (req, res) => {
+    const userId = String(req.body?.userId ?? '').trim();
+    if (!isSnowflake(userId)) return res.status(400).json({ error: 'that is not a valid discord user id' });
+    if (ADMIN_IDS.has(userId)) return res.status(400).json({ error: 'that user is already a primary admin' });
+    try {
+      await db.collection('panelaccess').doc(userId).set({ userid: userId, addedby: req.discord.user.id, addedat: new Date() });
+      accessCache.at = 0;
+      audit(req, 'access added', `gave ${userId} access to the owner panel`);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] access add failed:', err.message);
+      res.status(500).json({ error: 'could not add that user' });
+    }
+  });
+
+  app.delete('/api/admin/access/:userId', auth, adminOnly, primaryOnly, async (req, res) => {
+    const userId = req.params.userId;
+    if (!isSnowflake(userId)) return res.status(400).json({ error: 'invalid user id' });
+    if (ADMIN_IDS.has(userId)) return res.status(400).json({ error: 'primary admins cannot be removed' });
+    try {
+      const ref = db.collection('panelaccess').doc(userId);
+      if (!(await ref.get()).exists) return res.status(404).json({ error: 'that user does not have access' });
+      await ref.delete();
+      accessCache.at = 0;
+      audit(req, 'access removed', `removed ${userId} from the owner panel`);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] access remove failed:', err.message);
+      res.status(500).json({ error: 'could not remove that user' });
+    }
+  });
+
+  app.get('/api/admin/audit', auth, adminOnly, async (_req, res) => {
+    try {
+      const snap = await db.collection('auditlog').orderBy('at', 'desc').limit(200).get();
+      const rows = snap.docs.map((d) => {
+        const x = d.data();
+        return { id: d.id, actor: String(x.actor || ''), action: x.action || '', detail: x.detail || '', at: toUnix(x.at) };
+      });
+      const profiles = await resolveUsers([...new Set(rows.map((r) => r.actor).filter(isSnowflake))]);
+      res.json({ entries: rows.map((r) => ({ id: r.id, action: r.action, detail: r.detail, at: r.at, actor: profileOf(profiles, r.actor) })) });
+    } catch (err) {
+      console.error('[dashboard] audit read failed:', err.message);
+      res.status(500).json({ error: 'could not load the log' });
+    }
+  });
+
+  // long actions (restart all, messaging) run as jobs the page polls for progress
+  const jobs = new Map();
+  let restartAllJob = null;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function newJob(type, total, by) {
+    const job = { id: crypto.randomBytes(6).toString('hex'), type, total, done: 0, ok: 0, failed: 0, results: [], finished: false, by, startedat: unixNow() };
+    jobs.set(job.id, job);
+    if (jobs.size > 20) jobs.delete(jobs.keys().next().value);
+    return job;
+  }
+  function record(job, label, ok, error = null) {
+    job.done += 1;
+    if (ok) job.ok += 1;
+    else job.failed += 1;
+    if (job.results.length < 500) job.results.push({ label, ok, error });
+  }
+  const guildLabel = (id) => clientFor(id)?.guilds?.cache?.get(id)?.name || id;
+
+  app.get('/api/admin/jobs/:id', auth, adminOnly, (req, res) => {
+    const job = jobs.get(req.params.id);
+    if (!job) return res.status(404).json({ error: 'that job no longer exists' });
+    res.json(job);
+  });
+
+  app.post('/api/admin/restart-all', auth, adminOnly, async (req, res) => {
+    if (restartAllJob && !restartAllJob.finished) return res.status(409).json({ error: 'a restart is already in progress' });
+    try {
+      const [wl, bl] = await Promise.all([db.collection('whitelist').get(), db.collection('blacklist').get()]);
+      const blacklistIds = new Set(bl.docs.map((d) => d.id));
+      const now = unixNow();
+      const list = wl.docs
+        .map((d) => [d.id, normalize(d.id, d.data())])
+        .filter(([id, lic]) => ['active', 'error'].includes(licenseView(id, lic, blacklistIds, now).status));
+      if (list.length === 0) return res.status(400).json({ error: 'there are no bots to restart' });
+
+      const job = newJob('restart', list.length, req.discord.user.id);
+      restartAllJob = job;
+      audit(req, 'restart all', `${list.length} bot(s)`);
+      res.json({ jobId: job.id, total: job.total });
+
+      (async () => {
+        for (const [id, lic] of list) {
+          const label = guildLabel(id);
+          if (restarting.has(id)) {
+            record(job, label, false, 'already restarting');
+          } else {
+            restarting.add(id);
+            lastRestart.set(id, Date.now());
+            try {
+              const r = await restartBot(id, lic, req.discord.user.id);
+              record(job, label, r.ok, r.ok ? null : r.error);
+            } catch (err) {
+              record(job, label, false, String(err.message).slice(0, 120));
+            } finally {
+              restarting.delete(id);
+            }
+          }
+          await sleep(1500);
+        }
+        job.finished = true;
+      })();
+    } catch (err) {
+      console.error('[dashboard] restart all failed:', err.message);
+      res.status(500).json({ error: 'could not start the restart' });
+    }
+  });
+
+  // dm license owners through their own modmail bot. mode "global" = every owner, "specific" = owners of guildIds
+  app.post('/api/admin/messages', auth, adminOnly, async (req, res) => {
+    const bad = (msg) => res.status(400).json({ error: msg });
+    const mode = req.body?.mode;
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 100) : '';
+    if (mode !== 'global' && mode !== 'specific') return bad('mode must be global or specific');
+    if (!content) return bad('write a message first');
+    if (content.length > 2000) return bad('message is too long (max 2000)');
+
+    let guildIds = [];
+    if (mode === 'specific') {
+      guildIds = Array.isArray(req.body?.guildIds) ? [...new Set(req.body.guildIds.map(String))] : [];
+      if (guildIds.length === 0) return bad('choose at least one server');
+      if (guildIds.length > 200 || !guildIds.every(isSnowflake)) return bad('invalid server list');
+    }
+
+    try {
+      const wl = await db.collection('whitelist').get();
+      let docs = wl.docs.map((d) => [d.id, normalize(d.id, d.data())]);
+      if (mode === 'specific') docs = docs.filter(([id]) => guildIds.includes(id));
+      if (docs.length === 0) return bad('no matching servers');
+
+      // one message per owner, sent through the first of their bots that is connected
+      const owners = new Map(); // ownerId -> { via: guildId | null, label }
+      for (const [id, lic] of docs) {
+        if (!lic.ownerid) continue;
+        const connected = clientFor(id)?.ws?.status === 0;
+        const entry = owners.get(lic.ownerid) ?? { via: null, label: guildLabel(id) };
+        if (!entry.via && connected) entry.via = id;
+        owners.set(lic.ownerid, entry);
+      }
+      if (owners.size === 0) return bad('no owners to message');
+
+      const job = newJob('message', owners.size, req.discord.user.id);
+      audit(req, 'message', `${mode}, ${owners.size} owner(s): ${content.slice(0, 80)}`);
+      res.json({ jobId: job.id, total: job.total });
+
+      (async () => {
+        for (const [ownerId, { via, label }] of owners) {
+          const name = `${label} (${ownerId})`;
+          if (!via) {
+            record(job, name, false, 'bot is offline');
+          } else {
+            try {
+              const client = clientFor(via);
+              const user = await client.users.fetch(ownerId);
+              await user.send({ embeds: [{ title: title || 'message from the modmail team', description: content, color: 0x5865f2 }] });
+              record(job, name, true);
+            } catch (err) {
+              record(job, name, false, err.code === 50007 ? 'dms are closed' : String(err.message).slice(0, 120));
+            }
+          }
+          await sleep(400);
+        }
+        job.finished = true;
+      })();
+    } catch (err) {
+      console.error('[dashboard] message owners failed:', err.message);
+      res.status(500).json({ error: 'could not send the message' });
+    }
+  });
+
+  /* ---------------- dashboard action log (per server, visible to everyone with access to it) ---------------- */
+  // dashlog/{guildId}/entries/{auto id}: { at, actor, action, detail, changes: [{ field, from, to }] }
+  async function logAction(guildId, req, action, detail = '', changes = []) {
+    try {
+      await db
+        .collection('dashlog')
+        .doc(guildId)
+        .collection('entries')
+        .add({ at: new Date(), actor: req.discord.user.id, action, detail: String(detail).slice(0, 300), changes: changes.slice(0, 25) });
+    } catch (err) {
+      console.warn(`[dashboard] could not write action log (${action}): ${err.message}`);
+    }
+  }
+
+  app.get('/api/servers/:id/actions', auth, serverAccess, async (req, res) => {
+    try {
+      const snap = await db.collection('dashlog').doc(req.license.id).collection('entries').orderBy('at', 'desc').limit(200).get();
+      const rows = snap.docs.map((d) => {
+        const x = d.data();
+        return {
+          id: d.id,
+          actor: String(x.actor || ''),
+          action: x.action || '',
+          detail: x.detail || '',
+          changes: Array.isArray(x.changes) ? x.changes : [],
+          at: toUnix(x.at),
+        };
+      });
+      const profiles = await resolveUsers([...new Set(rows.map((r) => r.actor).filter(isSnowflake))]);
+      res.json({ entries: rows.map((r) => ({ ...r, actor: profileOf(profiles, r.actor) })) });
+    } catch (err) {
+      console.error('[dashboard] action log read failed:', err.message);
+      res.status(500).json({ error: 'could not load the action log' });
     }
   });
 

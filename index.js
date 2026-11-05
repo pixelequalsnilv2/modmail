@@ -458,7 +458,23 @@ control.on(Events.InteractionCreate, async (i) => {
   });
 
   await reconcileAll();
-  startDashboardApi({ db, running });
+  // the support server runs on the control bot (not in `running`), so the dashboard gets a handle to it
+  startDashboardApi({
+    db,
+    running,
+    support: SUPPORT_GUILD_ID
+      ? {
+          guildId: SUPPORT_GUILD_ID,
+          client: control,
+          get instance() {
+            return supportInstance;
+          },
+          set instance(value) {
+            supportInstance = value;
+          },
+        }
+      : null,
+  });
   db.collection('whitelist').onSnapshot((snap) => snap.docChanges().forEach((c) => reconcile(c.doc.id)));
   db.collection('blacklist').onSnapshot(() => reconcileAll());
 

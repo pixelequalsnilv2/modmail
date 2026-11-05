@@ -1133,7 +1133,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     const fetchedMessages = [];
 
     while (true) {
-      const options = { limit: 100 };
+      const options = { limit: 10000 };
       if (lastMessageId) options.before = lastMessageId;
       const messages = await channel.messages.fetch(options);
       if (messages.size === 0) break;
@@ -1209,7 +1209,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       });
     }
 
-    generateAndUploadMDX(channel.id, targetUser, messageHistory).catch((err) =>
+      AndUploadMDX(channel.id, targetUser, messageHistory).catch((err) =>
       console.error(`[${guildId}] [transcript] async upload error:`, err)
     );
     return channel.id;
@@ -1311,12 +1311,12 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       const logChannel = await channel.guild.channels.fetch(settings.modmaillogchannelid).catch(() => null);
       if (logChannel) {
         const idText = process.env.WEBAPP_URL
-          ? `[\`${channel.id}\`](${process.env.WEBAPP_URL}/?ticket=${channel.id})`
+          ? `[\`${channel.id}\`](${process.env.WEBAPP_URL}/?log=${channel.id})`
           : `\`${channel.id}\``;
         const desc =
           `**${targetUser.tag.toLowerCase()}** (\`${targetUser.id}\`)\n` +
           `${idText}: ${firstMessageContent}\n` +
-          `Thread Closed by ${moderator.tag.toLowerCase()} (${moderator.id}) • ${new Date().toUTCString()}`;
+          `thread closed by ${moderator.tag.toLowerCase()} (${moderator.id}) • ${new Date().toUTCString()}`;
         const sent = await logChannel
           .send({ embeds: [buildconfigembed('', desc, settings.colors.alert)] })
           .catch(() => null);
