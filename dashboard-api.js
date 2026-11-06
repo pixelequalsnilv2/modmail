@@ -302,8 +302,8 @@ function startDashboardApi({ db, running, support = null, port }) {
           return {
             id,
             name: guild?.name || `server ${id.slice(0, 6)}`,
-            icon: guild?.icon ? `https://.discordapp.com/icons/${id}/${guild.icon}.png?size=128` : null,
-            role: isSupport(id) ? 'portal' : lic.ownerid === user.id ? 'owner' : ' admin',
+            icon: guild?.icon ? `https://cdn.discordapp.com/icons/${id}/${guild.icon}.png?size=128` : null,
+            role: isSupport(id) ? 'main' : lic.ownerid === user.id ? 'owner' : 'manager',
             openTickets,
             ...view,
           };
@@ -480,7 +480,7 @@ function startDashboardApi({ db, running, support = null, port }) {
 
   // only the admins from .env (DASHBOARD_ADMIN_IDS) can add or remove other panel users
   function primaryOnly(req, res, next) {
-    if (!ADMIN_IDS.has(req.discord.user.id)) return res.status(403).json({ error: 'only admins can do that' });
+    if (!ADMIN_IDS.has(req.discord.user.id)) return res.status(403).json({ error: 'only primary admins can do that' });
     next();
   }
 
@@ -551,7 +551,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     const expires = Number(req.body.expires);
 
     const support = (process.env.SUPPORT_GUILD_ID || '').trim();
-    if (support && guildId === support) return bad('it already runs on the control bot');
+    if (support && guildId === support) return bad('that is your support server, it already runs on the control bot');
 
     try {
       const [g, o] = await db.getAll(db.collection('blacklist').doc(guildId), db.collection('blacklist').doc(ownerId));
@@ -1429,6 +1429,119 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
+  /* ---------------- gumroad license keys ---------------- */
+  // GUMROAD_PRODUCTS=<product id>:<days>,<product id>:<days>  (one gumroad product per plan)
+
+  function gumroadProducts() {
+    return (process.env.GUMROAD_PRODUCTS || '')
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map((entry) => {
+        const i = entry.lastIndexOf(':');
+        return { id: entry.slice(0, i).trim(), days: Number(entry.slice(i + 1)) };
+      })
+      .filter((p) => p.id && Number.isFinite(p.days) && p.days > 0);
+  }
+
+  async function gumroadVerify(productId, licenseKey, increment) {
+    const body = new URLSearchParams({ product_id: productId, license_key: licenseKey, increment_uses_count: String(increment) });
+    const r = await fetch('https://api.gumroad.com/v2/licenses/verify', { method: 'POST', body, signal: AbortSignal.timeout(8000) });
+    const data = await r.json().catch(() => null);
+    return { ok: Boolean(r.ok && data?.success), data };
+  }
+
+  // checks the key with gumroad, then adds the plan's days to the chosen server. each key works once.
+  async function redeemGumroad(req, res, rawKey, serverId) {
+    const { user, guilds } = req.discord;
+    const products = gumroadProducts();
+    if (products.length === 0) return res.status(503).json({ error: 'purchase keys are not set up yet, contact pixelequalsnil' });
+
+    const licenseKey = rawKey.match(/.{8}/g).join('-');
+    try {
+      // the buyer does not say which plan they bought, so try each configured product (read-only, no use consumed)
+      let found = null;
+      let unreachable = 0;
+      for (const product of products) {
+        try {
+          const v = await gumroadVerify(product.id, licenseKey, false);
+          if (v.ok) {
+            found = { product, purchase: v.data.purchase || {} };
+            break;
+          }
+        } catch {
+          unreachable += 1;
+        }
+      }
+      if (!found) {
+        if (unreachable === products.length) return res.status(502).json({ error: 'could not reach gumroad, try again in a moment' });
+        return res.status(404).json({ error: 'that key is not valid' });
+      }
+
+      const { product, purchase } = found;
+      if (purchase.refunded || purchase.chargebacked || purchase.disputed) {
+        return res.status(403).json({ error: 'that purchase was refunded or disputed' });
+      }
+
+      const duration = Math.round(product.days * 86400);
+      const claimRef = db.collection('gumroadredeems').doc(crypto.createHash('sha256').update(licenseKey).digest('hex'));
+      const licRef = db.collection('whitelist').doc(serverId);
+
+      const result = await db.runTransaction(async (tx) => {
+        if ((await tx.get(claimRef)).exists) throw httpError(410, 'that key has already been redeemed');
+
+        const licSnap = await tx.get(licRef);
+        if (!licSnap.exists) throw httpError(404, 'that server is not whitelisted');
+        const lic = normalize(serverId, licSnap.data());
+        const guild = guilds.find((g) => g.id === serverId);
+        if (lic.ownerid !== user.id && !(guild && canManage(guild))) throw httpError(403, 'you do not manage this server');
+
+        const [bg, bo] = await Promise.all([
+          tx.get(db.collection('blacklist').doc(serverId)),
+          tx.get(db.collection('blacklist').doc(lic.ownerid || '0')),
+        ]);
+        if (bg.exists || bo.exists || lic.status === 'blacklisted') throw httpError(403, 'this server is blacklisted');
+
+        const current = Number(lic.expiresat) || 0;
+        if (lic.lifetime === true || current >= LIFETIME_THRESHOLD) throw httpError(400, 'this server already has a lifetime license');
+
+        const expiresat = Math.max(current, unixNow()) + duration;
+        tx.set(claimRef, {
+          userid: user.id,
+          guildid: serverId,
+          productid: product.id,
+          saleid: purchase.sale_id || purchase.id || null,
+          days: product.days,
+          at: new Date(),
+        });
+        tx.set(
+          licRef,
+          {
+            expiresat,
+            status: 'active',
+            renewalnoticefor: null,
+            expirynoticefor: null,
+            renewalnoticeforfailed: null,
+            expirynoticeforfailed: null,
+            updatedat: new Date(),
+          },
+          { merge: true }
+        );
+        return { added: duration, expiresat };
+      });
+
+      // best effort: show the use in your gumroad dashboard too
+      gumroadVerify(product.id, licenseKey, true).catch(() => {});
+      console.log(`[dashboard] gumroad key redeemed by ${user.id} for guild ${serverId} (+${product.days}d)`);
+      logAction(serverId, req, 'key redeemed', `purchase key, added ${product.days} day(s)`);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err.status) return res.status(err.status).json({ error: err.message });
+      console.error('[dashboard] gumroad redeem failed:', err.message);
+      res.status(500).json({ error: 'could not redeem that key' });
+    }
+  }
+
   // a user can only try 10 keys a minute, so keys cannot be brute forced
   const redeemAttempts = new Map(); // userId -> { count, resetAt }
   function redeemLimited(userId) {
@@ -1447,10 +1560,15 @@ function startDashboardApi({ db, running, support = null, port }) {
     const { user, guilds } = req.discord;
     if (redeemLimited(user.id)) return res.status(429).json({ error: 'too many attempts, wait a minute and try again' });
 
-    const code = normalizeKey(req.body?.key);
     const serverId = String(req.body?.serverId ?? '').trim();
-    if (!code) return res.status(400).json({ error: 'keys look like XXXX-XXXX-XXXX' });
     if (!isSnowflake(serverId)) return res.status(400).json({ error: 'choose a server first' });
+
+    // keys bought on gumroad are 32 hex characters, our own keys are 12
+    const rawKey = String(req.body?.key ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (rawKey.length === 32 && /^[0-9A-F]+$/.test(rawKey)) return redeemGumroad(req, res, rawKey, serverId);
+
+    const code = normalizeKey(req.body?.key);
+    if (!code) return res.status(400).json({ error: 'that is not a valid key' });
 
     try {
       const keyRef = db.collection('keys').doc(code);
@@ -1783,6 +1901,315 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] action log read failed:', err.message);
       res.status(500).json({ error: 'could not load the action log' });
+    }
+  });
+
+  /* ---------------- self service setup ---------------- */
+  // a customer with a valid key sets up their own bot: key -> server -> bot token -> ticket category -> live bot
+
+  function makeLimiter(limit, windowMs) {
+    const hits = new Map(); // userId -> { count, resetAt }
+    return (userId) => {
+      const now = Date.now();
+      if (hits.size > 5000) hits.clear();
+      const entry = hits.get(userId);
+      if (!entry || entry.resetAt < now) {
+        hits.set(userId, { count: 1, resetAt: now + windowMs });
+        return false;
+      }
+      entry.count += 1;
+      return entry.count > limit;
+    };
+  }
+  const setupLookupLimited = makeLimiter(60, 60 * 1000);
+  const setupKeyLimited = makeLimiter(10, 60 * 1000);
+  const setupCompleteLimited = makeLimiter(5, 60 * 1000);
+
+  // application flag bits for the privileged intents the bot needs (full or limited access)
+  const INTENT_MESSAGE_CONTENT = (1 << 18) | (1 << 19);
+  const INTENT_GUILD_MEMBERS = (1 << 14) | (1 << 15);
+
+  // works out what a key is worth without using it up. throws httpError when it cannot be used.
+  async function resolveSetupKey(input, user) {
+    const raw = String(input ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+    // keys bought on gumroad
+    if (raw.length === 32 && /^[0-9A-F]+$/.test(raw)) {
+      const products = gumroadProducts();
+      if (products.length === 0) throw httpError(503, 'purchase keys are not set up yet, contact pixelequalsnil');
+      const licenseKey = raw.match(/.{8}/g).join('-');
+
+      let found = null;
+      let unreachable = 0;
+      for (const product of products) {
+        try {
+          const v = await gumroadVerify(product.id, licenseKey, false);
+          if (v.ok) {
+            found = { product, purchase: v.data.purchase || {} };
+            break;
+          }
+        } catch {
+          unreachable += 1;
+        }
+      }
+      if (!found) {
+        if (unreachable === products.length) throw httpError(502, 'could not reach gumroad, try again in a moment');
+        throw httpError(404, 'that key is not valid');
+      }
+      const { product, purchase } = found;
+      if (purchase.refunded || purchase.chargebacked || purchase.disputed) throw httpError(403, 'that purchase was refunded or disputed');
+
+      const claimRef = db.collection('gumroadredeems').doc(crypto.createHash('sha256').update(licenseKey).digest('hex'));
+      if ((await claimRef.get()).exists) throw httpError(410, 'that key has already been redeemed');
+      return { kind: 'gumroad', licenseKey, product, purchase, claimRef, duration: Math.round(product.days * 86400) };
+    }
+
+    // our own keys
+    const code = normalizeKey(input);
+    if (!code) throw httpError(400, 'that is not a valid key');
+    const keyRef = db.collection('keys').doc(code);
+    const snap = await keyRef.get();
+    if (!snap.exists) throw httpError(404, 'that key is not valid');
+    const key = snap.data();
+    if ((key.uses || 0) >= (key.maxuses || 1)) throw httpError(410, 'that key has already been used up');
+    if ((key.redeemedby || []).some((r) => String(r.userid) === user.id)) throw httpError(409, 'you have already redeemed this key');
+    return { kind: 'internal', code, keyRef, duration: Number(key.duration) };
+  }
+
+  // step 1: is the key good, and how much time does it give
+  app.post('/api/setup/key', auth, async (req, res) => {
+    if (setupKeyLimited(req.discord.user.id)) return res.status(429).json({ error: 'too many attempts, wait a minute and try again' });
+    try {
+      const key = await resolveSetupKey(req.body?.key, req.discord.user);
+      res.json({ ok: true, duration: key.duration });
+    } catch (err) {
+      if (err.status) return res.status(err.status).json({ error: err.message });
+      console.error('[dashboard] setup key check failed:', err.message);
+      res.status(500).json({ error: 'could not check that key' });
+    }
+  });
+
+  // live lookup while the server id is typed: shows the name if this person manages it
+  app.get('/api/setup/server/:id', auth, async (req, res) => {
+    const { user, guilds } = req.discord;
+    if (setupLookupLimited(user.id)) return res.status(429).json({ error: 'slow down for a moment' });
+    const id = req.params.id;
+    if (!isSnowflake(id)) return res.status(400).json({ error: 'that is not a valid server id' });
+    try {
+      const guild = guilds.find((g) => g.id === id);
+      const taken = isSupport(id) || (await db.collection('whitelist').doc(id).get()).exists;
+      res.json({
+        found: Boolean(guild),
+        canManage: Boolean(guild && canManage(guild)),
+        name: guild?.name ?? null,
+        icon: guild?.icon ? `https://cdn.discordapp.com/icons/${id}/${guild.icon}.png?size=128` : null,
+        alreadySetUp: taken,
+      });
+    } catch (err) {
+      console.error('[dashboard] setup server lookup failed:', err.message);
+      res.status(500).json({ error: 'could not look that server up' });
+    }
+  });
+
+  // live lookup while the bot token is typed. the token is only used for these calls and is never logged.
+  app.post('/api/setup/bot', auth, async (req, res) => {
+    if (setupLookupLimited(req.discord.user.id)) return res.status(429).json({ error: 'slow down for a moment' });
+    const token = String(req.body?.token ?? '').trim();
+    const serverId = String(req.body?.serverId ?? '').trim();
+    if (!token) return res.status(400).json({ error: 'enter your bot token' });
+
+    let me;
+    try {
+      me = await discordAsBot('/users/@me', token);
+    } catch {
+      return res.json({ valid: false, error: 'that bot token is invalid' });
+    }
+
+    const out = {
+      valid: true,
+      bot: { id: me.id, username: me.username, avatarUrl: avatarUrl(me) },
+      intents: { messageContent: false, guildMembers: false },
+      inServer: false,
+      serverName: null,
+      categories: [],
+      channels: [],
+      roles: [],
+    };
+
+    try {
+      const appInfo = await discordAsBot('/applications/@me', token);
+      const flags = Number(appInfo?.flags || 0);
+      out.intents.messageContent = Boolean(flags & INTENT_MESSAGE_CONTENT);
+      out.intents.guildMembers = Boolean(flags & INTENT_GUILD_MEMBERS);
+    } catch {
+      /* leave both false, the page tells the user to check them */
+    }
+
+    if (isSnowflake(serverId)) {
+      try {
+        const guild = await discordAsBot(`/guilds/${serverId}`, token);
+        const [channels, roles] = await Promise.all([
+          discordAsBot(`/guilds/${serverId}/channels`, token),
+          discordAsBot(`/guilds/${serverId}/roles`, token),
+        ]);
+        out.inServer = true;
+        out.serverName = guild.name;
+        out.categories = channels.filter((c) => c.type === 4).sort((a, b) => a.position - b.position).map((c) => ({ id: c.id, name: c.name }));
+        out.channels = channels.filter((c) => c.type === 0 || c.type === 5).sort((a, b) => a.position - b.position).map((c) => ({ id: c.id, name: c.name }));
+        out.roles = roles.filter((r) => r.name !== '@everyone' && !r.managed).sort((a, b) => b.position - a.position).map((r) => ({ id: r.id, name: r.name }));
+      } catch {
+        out.inServer = false;
+      }
+    }
+
+    res.json(out);
+  });
+
+  // final step: uses the key, creates the license and settings, and brings the bot online
+  app.post('/api/setup/complete', auth, async (req, res) => {
+    const { user, guilds } = req.discord;
+    if (setupCompleteLimited(user.id)) return res.status(429).json({ error: 'too many attempts, wait a minute and try again' });
+
+    const bad = (msg) => res.status(400).json({ error: msg });
+    const serverId = String(req.body?.serverId ?? '').trim();
+    const token = String(req.body?.token ?? '').trim();
+    const categoryId = String(req.body?.categoryId ?? '').trim();
+    const logChannelId = String(req.body?.logChannelId ?? '').trim();
+    const staffRoleId = String(req.body?.staffRoleId ?? '').trim();
+
+    if (!isSnowflake(serverId)) return bad('enter a valid server id');
+    if (!token) return bad('enter your bot token');
+    if (!isSnowflake(categoryId)) return bad('choose a ticket category');
+    if (logChannelId && !isSnowflake(logChannelId)) return bad('invalid log channel');
+    if (staffRoleId && !isSnowflake(staffRoleId)) return bad('invalid staff role');
+    if (isSupport(serverId)) return bad('that server cannot be set up here');
+
+    try {
+      const guild = guilds.find((g) => g.id === serverId);
+      if (!guild || !canManage(guild)) return res.status(403).json({ error: 'you need administrator or manage server in that server' });
+
+      const key = await resolveSetupKey(req.body?.key, user);
+
+      let me;
+      try {
+        me = await discordAsBot('/users/@me', token);
+      } catch {
+        return bad('that bot token is invalid');
+      }
+
+      const appInfo = await discordAsBot('/applications/@me', token).catch(() => null);
+      const flags = Number(appInfo?.flags || 0);
+      if (!(flags & INTENT_MESSAGE_CONTENT) || !(flags & INTENT_GUILD_MEMBERS)) {
+        return bad('turn on the message content and server members intents for your bot in the discord developer portal');
+      }
+
+      let channels;
+      let roles;
+      try {
+        await discordAsBot(`/guilds/${serverId}`, token);
+        [channels, roles] = await Promise.all([discordAsBot(`/guilds/${serverId}/channels`, token), discordAsBot(`/guilds/${serverId}/roles`, token)]);
+      } catch {
+        return bad('your bot is not in that server yet. invite it first');
+      }
+      if (!channels.some((c) => c.id === categoryId && c.type === 4)) return bad('that ticket category does not exist');
+      if (logChannelId && !channels.some((c) => c.id === logChannelId && (c.type === 0 || c.type === 5))) return bad('that log channel does not exist');
+      if (staffRoleId && !roles.some((r) => r.id === staffRoleId)) return bad('that staff role does not exist');
+
+      const reuse = await db.collection('whitelist').where('botid', '==', me.id).limit(1).get();
+      if (!reuse.empty) return res.status(409).json({ error: 'that bot is already running for another server' });
+
+      const tokenenc = encryptToken(token);
+      const licRef = db.collection('whitelist').doc(serverId);
+      const settingsRef = db.collection('settings').doc(serverId);
+
+      await db.runTransaction(async (tx) => {
+        // the key is checked again inside the transaction so two people cannot use the same one
+        let keyData = null;
+        if (key.kind === 'internal') {
+          const keySnap = await tx.get(key.keyRef);
+          if (!keySnap.exists) throw httpError(404, 'that key is not valid');
+          keyData = keySnap.data();
+          if ((keyData.uses || 0) >= (keyData.maxuses || 1)) throw httpError(410, 'that key has already been used up');
+          if ((keyData.redeemedby || []).some((r) => String(r.userid) === user.id)) throw httpError(409, 'you have already redeemed this key');
+        } else if ((await tx.get(key.claimRef)).exists) {
+          throw httpError(410, 'that key has already been redeemed');
+        }
+
+        if ((await tx.get(licRef)).exists) throw httpError(409, 'this server is already set up. use the redeem tab to add time');
+        const [bg, bo] = await Promise.all([tx.get(db.collection('blacklist').doc(serverId)), tx.get(db.collection('blacklist').doc(user.id))]);
+        if (bg.exists || bo.exists) throw httpError(403, 'this server or account is blacklisted');
+
+        const expiresat = unixNow() + key.duration;
+        if (key.kind === 'internal') {
+          tx.update(key.keyRef, {
+            uses: (keyData.uses || 0) + 1,
+            redeemedby: [...(keyData.redeemedby || []), { userid: user.id, guildid: serverId, at: new Date() }],
+          });
+        } else {
+          tx.set(key.claimRef, {
+            userid: user.id,
+            guildid: serverId,
+            productid: key.product.id,
+            saleid: key.purchase.sale_id || key.purchase.id || null,
+            days: key.product.days,
+            at: new Date(),
+          });
+        }
+
+        tx.set(licRef, {
+          guildid: serverId,
+          ownerid: user.id,
+          tokenenc,
+          botid: me.id,
+          expiresat,
+          status: 'active',
+          renewalnoticefor: null,
+          expirynoticefor: null,
+          lasterror: null,
+          addedby: user.id,
+          source: 'self-service',
+          createdat: new Date(),
+          updatedat: new Date(),
+        });
+        tx.set(
+          settingsRef,
+          {
+            modcategoryid: categoryId,
+            ...(logChannelId ? { modmaillogchannelid: logChannelId } : {}),
+            ...(staffRoleId ? { staffroles: [staffRoleId] } : {}),
+            updatedat: new Date(),
+          },
+          { merge: true }
+        );
+      });
+
+      if (key.kind === 'gumroad') gumroadVerify(key.product.id, key.licenseKey, true).catch(() => {});
+      console.log(`[dashboard] self service setup by ${user.id} for guild ${serverId}`);
+      audit(req, 'self-service setup', `${serverId} set up by ${user.id}, ${Math.round(key.duration / 86400)} day(s)`);
+      logAction(serverId, req, 'setup', `modmail set up for ${Math.round(key.duration / 86400)} day(s)`);
+
+      // creating the license makes the license loop in index.js start the bot, so wait for it to connect
+      let online = false;
+      for (let i = 0; i < 20; i += 1) {
+        if (clientFor(serverId)?.ws?.status === 0) {
+          online = true;
+          break;
+        }
+        await sleep(1000);
+      }
+      const saved = (await licRef.get()).data() || {};
+      res.json({
+        ok: true,
+        online,
+        lasterror: online ? null : saved.lasterror || null,
+        botName: me.username,
+        serverName: guild.name,
+        expiresat: saved.expiresat,
+      });
+    } catch (err) {
+      if (err.status) return res.status(err.status).json({ error: err.message });
+      console.error('[dashboard] self service setup failed:', err.message);
+      res.status(500).json({ error: 'could not finish the setup' });
     }
   });
 
