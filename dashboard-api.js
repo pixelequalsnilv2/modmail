@@ -393,10 +393,14 @@ function startDashboardApi({ db, running, support = null, port }) {
             }
           }
 
+          // the bot knows the banner even when this person is not in the server
+          const banner = guild?.banner ?? clientFor(id)?.guilds?.cache?.get(id)?.banner;
+
           return {
             id,
             name: guild?.name || `server ${id.slice(0, 6)}`,
             icon: guild?.icon ? `https://cdn.discordapp.com/icons/${id}/${guild.icon}.png?size=128` : null,
+            banner: banner ? `https://cdn.discordapp.com/banners/${id}/${banner}.png?size=1024` : null,
             role: isSupport(id) ? 'main' : lic.ownerid === user.id ? 'owner' : guild && canManage(guild) ? 'manager' : 'granted',
             perms: [...perms.get(id)],
             openTickets,
