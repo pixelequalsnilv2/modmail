@@ -134,13 +134,23 @@ function startDashboardApi({ db, running, support = null, port }) {
   }
 
   const listenPort = port || Number(process.env.DASHBOARD_PORT) || 3001;
+  // sites allowed to call this api (set DASHBOARD_ORIGIN in .env, comma separated, e.g. https://modmail.online)
   const origins = (process.env.DASHBOARD_ORIGIN || 'http://localhost:5173')
     .split(',')
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/\/+$/, ''))
     .filter(Boolean);
+  console.log(`[dashboard] allowed origins: ${origins.join(', ')}`);
 
   const app = express();
-  app.use(cors({ origin: origins }));
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin || origins.includes(origin)) return callback(null, true);
+        console.warn(`[dashboard] blocked request from ${origin}. add it to DASHBOARD_ORIGIN.`);
+        callback(null, false);
+      },
+    })
+  );
   app.use(express.json({ limit: '16kb' }));
 
   /* ---------------- discord helpers ---------------- */
