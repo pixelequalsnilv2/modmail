@@ -13,6 +13,8 @@ const { FieldValue } = require('firebase-admin/firestore');
 const { createModmailInstance, NOTE_MAX_LENGTH } = require('./modmail');
 
 const DISCORD_API = 'https://discord.com/api/v10';
+// the discord app the website logs in with. this id is public, it is part of the login link.
+const DISCORD_CLIENT_ID = (process.env.DISCORD_CLIENT_ID || '1538597283887718450').trim();
 const ADMINISTRATOR = 0x8n;
 const MANAGE_GUILD = 0x20n;
 
@@ -193,6 +195,10 @@ function startDashboardApi({ db, running, support = null, port }) {
     const hit = discordCache.get(key);
     if (hit && Date.now() - hit.at < DISCORD_CACHE_MS) return hit.value;
     if (loginLookupLimited(ip)) throw Object.assign(new Error('too many logins'), { status: 429 });
+
+    // discord answers these routes for a token from any app, so a login made for another site must be refused here
+    const grant = await discordGet('/oauth2/@me', token);
+    if (grant.application?.id !== DISCORD_CLIENT_ID) throw Object.assign(new Error('token from another app'), { status: 401 });
 
     const [user, guilds] = await Promise.all([discordGet('/users/@me', token), discordGet('/users/@me/guilds', token)]);
     const value = { user, guilds };
@@ -378,6 +384,18 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   }
 
+  // these roles decide who is staff in the bot, so manage server alone must not be able to change them
+  async function canChangeStaff(req) {
+    const { user, guilds } = req.discord;
+    const { id, lic } = req.license;
+    const guild = guilds.find((g) => g.id === id);
+    if (lic.ownerid === user.id || guild?.owner === true) return true;
+    if ((BigInt(guild?.permissions || '0') & ADMINISTRATOR) !== 0n) return true;
+    return isSupport(id) && isPanelAdmin(user.id);
+  }
+
+  const sameIds = (a, b) => [...(a || [])].sort().join() === [...(b || [])].sort().join();
+
   app.get('/api/servers/:id/settings', auth, serverAccess, async (req, res) => {
     try {
       const snap = await db.collection('settings').doc(req.license.id).get();
@@ -462,6 +480,15 @@ function startDashboardApi({ db, running, support = null, port }) {
 
     try {
       const before = (await db.collection('settings').doc(req.license.id).get()).data() || {};
+
+      // the form sends every field on each save, so only a real change counts
+      const staffChanged =
+        (patch.modroleid !== undefined && patch.modroleid !== (before.modroleid ?? DEFAULTS.modroleid)) ||
+        (patch.staffroles !== undefined && !sameIds(patch.staffroles, before.staffroles));
+      if (staffChanged && !(await canChangeStaff(req))) {
+        return res.status(403).json({ error: 'only administrators can change the staff roles' });
+      }
+
       await db.collection('settings').doc(req.license.id).set({ ...patch, updatedat: new Date() }, { merge: true });
       const show = (v) => (Array.isArray(v) ? v.join(', ') : String(v ?? '')).slice(0, 80);
       const changes = [];

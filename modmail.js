@@ -1155,6 +1155,12 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     return executedAny;
   }
 
+  // a saved message can only give or take a role whose permissions the person running it already has
+  async function canuserole(member, roleId) {
+    const role = await member.guild.roles.fetch(roleId).catch(() => null);
+    return Boolean(role) && member.permissions.has(role.permissions);
+  }
+
   async function handlemessageexecution(message, targetuser, template, settings, member) {
     let textContent = template;
     const rolesToAdd = [];
@@ -1210,13 +1216,25 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     if (rolesToAdd.length > 0 || rolesToRemove.length > 0) {
       const targetMember = await message.guild.members.fetch(targetuser.id).catch(() => null);
       if (targetMember) {
+        const refuse = (roleId) =>
+          message.channel.send({
+            embeds: [buildconfigembed('role not changed', `you need every permission <@&${roleId}> has to use it in a saved message.`, settings.colors.alert)],
+          });
         for (const roleId of rolesToAdd) {
+          if (!(await canuserole(member, roleId))) {
+            await refuse(roleId);
+            continue;
+          }
           await targetMember.roles.add(roleId).catch((e) => console.error(`[${guildId}] failed to add role: ${e}`));
           await message.channel.send({
             embeds: [buildconfigembed('role added', `role <@&${roleId}> added to **${targetuser.tag.toLowerCase()}**`, settings.colors.alert)],
           });
         }
         for (const roleId of rolesToRemove) {
+          if (!(await canuserole(member, roleId))) {
+            await refuse(roleId);
+            continue;
+          }
           await targetMember.roles.remove(roleId).catch((e) => console.error(`[${guildId}] failed to remove role: ${e}`));
           await message.channel.send({
             embeds: [buildconfigembed('role removed', `role <@&${roleId}> removed from **${targetuser.tag.toLowerCase()}**`, settings.colors.alert)],
