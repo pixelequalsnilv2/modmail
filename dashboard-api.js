@@ -1150,10 +1150,8 @@ function startDashboardApi({ db, running, support = null, port }) {
 
   // makes a customer's bot leave its server. the license and the bot process are left alone,
   // so inviting the bot back is all it takes to undo this.
-  // expired licenses can still do this: the bot is not running then, but its token can still leave the server.
-  app.post('/api/servers/:id/kick', auth, serverAccess, async (req, res) => {
+  app.post('/api/servers/:id/kick', auth, serverAccess, writable, async (req, res) => {
     const id = req.license.id;
-    if (req.license.view.status === 'blacklisted') return res.status(403).json({ error: 'locked while the license is blacklisted' });
     // the main server runs on the control bot, which every license depends on
     if (isSupport(id)) return res.status(400).json({ error: 'the main server bot cannot be kicked' });
     if (restarting.has(id)) return res.status(409).json({ error: 'this bot is restarting, try again in a moment' });
