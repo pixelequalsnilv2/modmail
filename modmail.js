@@ -225,6 +225,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   const activetickets = new Map();
   const scheduledCloses = new Map();
   const transcriptfailures = new Set(); // channels whose last close stopped because the transcript was not saved
+  const ticketlocks = new Map(); // userId -> the ticket lookup or creation in progress
   let stopped = false;
 
   let settingsCache = null;
@@ -294,6 +295,17 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     if (member.permissions.has(PermissionsBitField.Flags.Administrator)) return true;
     if (settings.modroleid) return member.roles.cache.has(settings.modroleid);
     return member.permissions.has(PermissionsBitField.Flags.ManageMessages);
+  }
+
+  // one at a time per user, so messages sent together cannot each open their own ticket
+  async function withticketlock(userId, work) {
+    const run = (ticketlocks.get(userId) ?? Promise.resolve()).catch(() => null).then(work);
+    ticketlocks.set(userId, run);
+    try {
+      return await run;
+    } finally {
+      if (ticketlocks.get(userId) === run) ticketlocks.delete(userId);
+    }
   }
 
   async function findOpenTicketChannel(guild, userId) {
@@ -447,13 +459,15 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     const guild = client.guilds.cache.get(guildId) || (await client.guilds.fetch(guildId).catch(() => null));
     if (!guild) return message.channel.send('modmail is currently unavailable.');
 
-    let modchannel = await findOpenTicketChannel(guild, message.author.id);
-
-    if (!modchannel) {
+    const opened = await withticketlock(message.author.id, async () => {
+      const existing = await findOpenTicketChannel(guild, message.author.id);
+      if (existing) return { channel: existing };
       const member = await guild.members.fetch(message.author.id).catch(() => null);
-      if (!member) return message.channel.send('you must be a member of the server to open a ticket.');
-      modchannel = await createTicketForUser(guild, message.author, settings);
-    }
+      if (!member) return { notMember: true };
+      return { channel: await createTicketForUser(guild, message.author, settings) };
+    });
+    if (opened.notMember) return message.channel.send('you must be a member of the server to open a ticket.');
+    const modchannel = opened.channel;
 
     if (!modchannel) {
       if (settings.notsentemoji) await message.react(settings.notsentemoji).catch(() => null);
@@ -699,12 +713,14 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         .where('guildid', '==', guildId)
         .get();
 
-      if (snap.empty) {
+      // logs moved here by a license transfer belong to another server
+      const ownLogs = snap.docs.filter((doc) => !doc.data().transferredfrom);
+      if (ownLogs.length === 0) {
         await usage('modmail logs', `no past ticket logs found for user **${displayName}**.`);
         return true;
       }
 
-      const allLogs = snap.docs.map((doc) => {
+      const allLogs = ownLogs.map((doc) => {
         const data = doc.data();
         const dateObj = data.createdat?.toDate ? data.createdat.toDate() : new Date();
         const idDisplay = data.transcripturl ? `[${doc.id}](${data.transcripturl})` : `${doc.id}`;
@@ -781,11 +797,15 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         await usage('contact error', 'user not found.');
         return true;
       }
-      if (await findOpenTicketChannel(message.guild, targetUser.id)) {
+      const opened = await withticketlock(targetUser.id, async () => {
+        if (await findOpenTicketChannel(message.guild, targetUser.id)) return { active: true };
+        return { channel: await createTicketForUser(message.guild, targetUser, settings) };
+      });
+      if (opened.active) {
         await usage('contact error', 'this user already has an active ticket in this server.');
         return true;
       }
-      const modchannel = await createTicketForUser(message.guild, targetUser, settings);
+      const modchannel = opened.channel;
       if (!modchannel) {
         await usage('contact error', 'modmail category is not configured.');
         return true;
@@ -981,7 +1001,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       if (!targetMsgId) return usage('delete error', `usage: \`${p}delete <message_id>\``);
 
       const recordDoc = await db.collection('messagerecord').doc(targetMsgId).get();
-      if (!recordDoc.exists) return usage('delete error', 'message record not found or already deleted.');
+      if (!recordDoc.exists || recordDoc.data().guildid !== guildId) return usage('delete error', 'message record not found or already deleted.');
 
       const data = recordDoc.data();
       const targetDM = await targetuser.createDM().catch(() => null);
@@ -1030,7 +1050,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       if (!targetMsgId || !newText) return usage('edit error', `usage: \`${p}edit <message_id> <new_text>\``);
 
       const recordDoc = await db.collection('messagerecord').doc(targetMsgId).get();
-      if (!recordDoc.exists) return usage('edit error', 'message record not found.');
+      if (!recordDoc.exists || recordDoc.data().guildid !== guildId) return usage('edit error', 'message record not found.');
 
       const data = recordDoc.data();
       const updatedEmbed = buildstandardembed(message.author, newText, settings.colors.mod, gethighestpermissionrole(member));
@@ -1552,7 +1572,16 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     });
   }
 
-  const handleReactionSync = async (reaction, user) => {
+  // every bot shares one process, so an error in here must never go unhandled
+  const guarded = (handler) => async (...args) => {
+    try {
+      await handler(...args);
+    } catch (err) {
+      console.error(`[${guildId}] reaction error:`, err);
+    }
+  };
+
+  const onReactionAdd = guarded(async (reaction, user) => {
     if (stopped || user.bot) return;
 
     if (reaction.partial) {
@@ -1603,7 +1632,29 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         }
       }
     }
-  };
+  });
+
+  const onReactionRemove = guarded(async (reaction, user) => {
+    if (stopped || user.bot) return;
+    if (reaction.partial) { try { await reaction.fetch(); } catch { return; } }
+    if (reaction.message.partial) { try { await reaction.message.fetch(); } catch { return; } }
+
+    const messageId = reaction.message.id;
+    const emoji = reaction.emoji;
+
+    if (reaction.message.guild && reaction.message.guild.id === guildId) {
+      const recordDoc = await db.collection('messagerecord').doc(messageId).get();
+      if (!recordDoc.exists) return;
+      const data = recordDoc.data();
+      const targetUser = await client.users.fetch(data.userid).catch(() => null);
+      const dmChannel = await targetUser?.createDM().catch(() => null);
+      const dmMsg = await dmChannel?.messages.fetch(data.dmmessageid).catch(() => null);
+
+      const botReaction = dmMsg?.reactions.cache.find(r => r.emoji.name === emoji.name || r.emoji.id === emoji.id);
+      const existingUserReaction = botReaction?.users.cache.get(client.user.id);
+      if (existingUserReaction) await botReaction.users.remove(client.user.id).catch(() => null);
+    }
+  });
 
   const onMessageCreate = async (message) => {
     try {
@@ -1628,30 +1679,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
   client.on(Events.MessageCreate, onMessageCreate);
   client.on(Events.InteractionCreate, onInteractionCreate);
-  client.on(Events.MessageReactionAdd, handleReactionSync);
-  
-  client.on(Events.MessageReactionRemove, async (reaction, user) => {
-    if (stopped || user.bot) return;
-    if (reaction.partial) { try { await reaction.fetch(); } catch { return; } }
-    if (reaction.message.partial) { try { await reaction.message.fetch(); } catch { return; } }
-
-    const messageId = reaction.message.id;
-    const emoji = reaction.emoji;
-
-    if (reaction.message.guild && reaction.message.guild.id === guildId) {
-      const recordDoc = await db.collection('messagerecord').doc(messageId).get();
-      if (!recordDoc.exists) return;
-      const data = recordDoc.data();
-      const targetUser = await client.users.fetch(data.userid).catch(() => null);
-      const dmChannel = await targetUser?.createDM().catch(() => null);
-      const dmMsg = await dmChannel?.messages.fetch(data.dmmessageid).catch(() => null);
-      
-      const botReaction = dmMsg?.reactions.cache.find(r => r.emoji.name === emoji.name || r.emoji.id === emoji.id);
-      const existingUserReaction = botReaction?.users.cache.get(client.user.id);
-      if (existingUserReaction) await botReaction.users.remove(client.user.id).catch(() => null);
-    }
-  });
-
+  client.on(Events.MessageReactionAdd, onReactionAdd);
+  client.on(Events.MessageReactionRemove, onReactionRemove);
   client.on('error', onClientError);
 
   function start(token) {
@@ -1689,7 +1718,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     stopped = true;
     client.off(Events.MessageCreate, onMessageCreate);
     client.off(Events.InteractionCreate, onInteractionCreate);
-    client.off(Events.MessageReactionAdd, handleReactionSync);
+    client.off(Events.MessageReactionAdd, onReactionAdd);
+    client.off(Events.MessageReactionRemove, onReactionRemove);
     client.off('error', onClientError);
     for (const t of scheduledCloses.values()) clearTimeout(t);
     scheduledCloses.clear();

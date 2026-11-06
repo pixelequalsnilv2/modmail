@@ -9,6 +9,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
+const { FieldValue } = require('firebase-admin/firestore');
 const { createModmailInstance, NOTE_MAX_LENGTH } = require('./modmail');
 
 const DISCORD_API = 'https://discord.com/api/v10';
@@ -142,6 +143,7 @@ function startDashboardApi({ db, running, support = null, port }) {
   console.log(`[dashboard] allowed origins: ${origins.join(', ')}`);
 
   const app = express();
+  app.disable('x-powered-by');
   app.use(
     cors({
       origin: (origin, callback) => {
@@ -151,6 +153,25 @@ function startDashboardApi({ db, running, support = null, port }) {
       },
     })
   );
+
+  // the api only listens on this machine, so every visitor arrives through the cloudflare tunnel
+  function clientIp(req) {
+    const socketIp = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    const local = socketIp === '127.0.0.1' || socketIp === '::1';
+    return (local && req.headers['cf-connecting-ip']) || socketIp;
+  }
+
+  const ipLimited = makeLimiter(240, 60 * 1000);
+  // logins discord has to check. a real visitor needs about one a minute, and every bot shares this ip,
+  // so a flood of fake tokens must never reach discord.
+  const loginLookupLimited = makeLimiter(30, 60 * 1000);
+
+  app.use((req, res, next) => {
+    if (!ipLimited(clientIp(req))) return next();
+    res.set('Retry-After', '60');
+    res.status(429).json({ error: 'too many requests, wait a minute and try again' });
+  });
+
   app.use(express.json({ limit: '16kb' }));
 
   /* ---------------- discord helpers ---------------- */
@@ -167,10 +188,11 @@ function startDashboardApi({ db, running, support = null, port }) {
     return res.json();
   }
 
-  async function getDiscordSession(token) {
+  async function getDiscordSession(token, ip) {
     const key = crypto.createHash('sha256').update(token).digest('hex');
     const hit = discordCache.get(key);
     if (hit && Date.now() - hit.at < DISCORD_CACHE_MS) return hit.value;
+    if (loginLookupLimited(ip)) throw Object.assign(new Error('too many logins'), { status: 429 });
 
     const [user, guilds] = await Promise.all([discordGet('/users/@me', token), discordGet('/users/@me/guilds', token)]);
     const value = { user, guilds };
@@ -197,11 +219,11 @@ function startDashboardApi({ db, running, support = null, port }) {
     if (!token) return res.status(401).json({ error: 'not logged in' });
 
     try {
-      req.discord = await getDiscordSession(token);
+      req.discord = await getDiscordSession(token, clientIp(req));
       next();
     } catch (err) {
       if (err.status === 401) return res.status(401).json({ error: 'session expired, log in again' });
-      if (err.status === 429) return res.status(429).json({ error: 'discord is rate limiting us, try again shortly' });
+      if (err.status === 429) return res.status(429).json({ error: 'too many requests, wait a minute and try again' });
       console.error('[dashboard] discord error:', err.message);
       res.status(502).json({ error: 'could not reach discord' });
     }
@@ -691,7 +713,8 @@ function startDashboardApi({ db, running, support = null, port }) {
     const ticketSnap = await db.collection('tickets').doc(ticketId).get();
     if (!ticketSnap.exists) return { status: 404, error: 'ticket not found' };
 
-    const guildId = String(ticketSnap.data().guildid || '');
+    const ticket = ticketSnap.data();
+    const guildId = String(ticket.guildid || '');
     const isAdmin = await isPanelAdmin(req.discord.user.id);
     const licSnap = await db.collection('whitelist').doc(guildId).get();
     const lic = licSnap.exists ? normalize(guildId, licSnap.data()) : null;
@@ -699,7 +722,9 @@ function startDashboardApi({ db, running, support = null, port }) {
     if (!isAdmin) {
       const guild = req.discord.guilds.find((g) => g.id === guildId);
       const isLicenseOwner = lic?.ownerid === req.discord.user.id;
-      if (!isLicenseOwner && !(guild && canManage(guild))) return { status: 403, error: 'you do not manage this server' };
+      // a log moved here by a license transfer belongs to another server, so this server's staff may not read it
+      const isStaff = !ticket.transferredfrom && guild && canManage(guild);
+      if (!isLicenseOwner && !isStaff) return { status: 403, error: 'you do not manage this server' };
     }
 
     let licenseStatus = null;
@@ -791,7 +816,10 @@ function startDashboardApi({ db, running, support = null, port }) {
         .where('status', '==', 'closed')
         .get();
 
+      const seesTransferred = req.license.lic.ownerid === req.discord.user.id || (await isPanelAdmin(req.discord.user.id));
+
       const tickets = snap.docs
+        .filter((d) => seesTransferred || !d.data().transferredfrom)
         .map((d) => {
           const x = d.data();
           const createdat = toUnix(x.createdat);
@@ -1633,119 +1661,6 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
-  /* ---------------- gumroad license keys ---------------- */
-  // GUMROAD_PRODUCTS=<product id>:<days>,<product id>:<days>  (one gumroad product per plan)
-
-  function gumroadProducts() {
-    return (process.env.GUMROAD_PRODUCTS || '')
-      .split(',')
-      .map((entry) => entry.trim())
-      .filter(Boolean)
-      .map((entry) => {
-        const i = entry.lastIndexOf(':');
-        return { id: entry.slice(0, i).trim(), days: Number(entry.slice(i + 1)) };
-      })
-      .filter((p) => p.id && Number.isFinite(p.days) && p.days > 0);
-  }
-
-  async function gumroadVerify(productId, licenseKey, increment) {
-    const body = new URLSearchParams({ product_id: productId, license_key: licenseKey, increment_uses_count: String(increment) });
-    const r = await fetch('https://api.gumroad.com/v2/licenses/verify', { method: 'POST', body, signal: AbortSignal.timeout(8000) });
-    const data = await r.json().catch(() => null);
-    return { ok: Boolean(r.ok && data?.success), data };
-  }
-
-  // checks the key with gumroad, then adds the plan's days to the chosen server. each key works once.
-  async function redeemGumroad(req, res, rawKey, serverId) {
-    const { user, guilds } = req.discord;
-    const products = gumroadProducts();
-    if (products.length === 0) return res.status(503).json({ error: 'purchase keys are not set up yet, contact pixelequalsnil' });
-
-    const licenseKey = rawKey.match(/.{8}/g).join('-');
-    try {
-      // the buyer does not say which plan they bought, so try each configured product (read-only, no use consumed)
-      let found = null;
-      let unreachable = 0;
-      for (const product of products) {
-        try {
-          const v = await gumroadVerify(product.id, licenseKey, false);
-          if (v.ok) {
-            found = { product, purchase: v.data.purchase || {} };
-            break;
-          }
-        } catch {
-          unreachable += 1;
-        }
-      }
-      if (!found) {
-        if (unreachable === products.length) return res.status(502).json({ error: 'could not reach gumroad, try again in a moment' });
-        return res.status(404).json({ error: 'that key is not valid' });
-      }
-
-      const { product, purchase } = found;
-      if (purchase.refunded || purchase.chargebacked || purchase.disputed) {
-        return res.status(403).json({ error: 'that purchase was refunded or disputed' });
-      }
-
-      const duration = Math.round(product.days * 86400);
-      const claimRef = db.collection('gumroadredeems').doc(crypto.createHash('sha256').update(licenseKey).digest('hex'));
-      const licRef = db.collection('whitelist').doc(serverId);
-
-      const result = await db.runTransaction(async (tx) => {
-        if ((await tx.get(claimRef)).exists) throw httpError(410, 'that key has already been redeemed');
-
-        const licSnap = await tx.get(licRef);
-        if (!licSnap.exists) throw httpError(404, 'that server is not whitelisted');
-        const lic = normalize(serverId, licSnap.data());
-        const guild = guilds.find((g) => g.id === serverId);
-        if (lic.ownerid !== user.id && !(guild && canManage(guild))) throw httpError(403, 'you do not manage this server');
-
-        const [bg, bo] = await Promise.all([
-          tx.get(db.collection('blacklist').doc(serverId)),
-          tx.get(db.collection('blacklist').doc(lic.ownerid || '0')),
-        ]);
-        if (bg.exists || bo.exists || lic.status === 'blacklisted') throw httpError(403, 'this server is blacklisted');
-
-        const current = Number(lic.expiresat) || 0;
-        if (lic.lifetime === true || current >= LIFETIME_THRESHOLD) throw httpError(400, 'this server already has a lifetime license');
-
-        const expiresat = Math.max(current, unixNow()) + duration;
-        tx.set(claimRef, {
-          userid: user.id,
-          guildid: serverId,
-          productid: product.id,
-          saleid: purchase.sale_id || purchase.id || null,
-          days: product.days,
-          at: new Date(),
-        });
-        tx.set(
-          licRef,
-          {
-            expiresat,
-            status: 'active',
-            renewalnoticefor: null,
-            expirynoticefor: null,
-            renewalnoticeforfailed: null,
-            expirynoticeforfailed: null,
-            updatedat: new Date(),
-          },
-          { merge: true }
-        );
-        return { added: duration, expiresat };
-      });
-
-      // best effort: show the use in your gumroad dashboard too
-      gumroadVerify(product.id, licenseKey, true).catch(() => {});
-      console.log(`[dashboard] gumroad key redeemed by ${user.id} for guild ${serverId} (+${product.days}d)`);
-      logAction(serverId, req, 'key redeemed', `purchase key, added ${product.days} day(s)`);
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      if (err.status) return res.status(err.status).json({ error: err.message });
-      console.error('[dashboard] gumroad redeem failed:', err.message);
-      res.status(500).json({ error: 'could not redeem that key' });
-    }
-  }
-
   // a user can only try 10 keys a minute, so keys cannot be brute forced
   const redeemAttempts = new Map(); // userId -> { count, resetAt }
   function redeemLimited(userId) {
@@ -1766,10 +1681,6 @@ function startDashboardApi({ db, running, support = null, port }) {
 
     const serverId = String(req.body?.serverId ?? '').trim();
     if (!isSnowflake(serverId)) return res.status(400).json({ error: 'choose a server first' });
-
-    // keys bought on gumroad are 32 hex characters, our own keys are 12
-    const rawKey = String(req.body?.key ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (rawKey.length === 32 && /^[0-9A-F]+$/.test(rawKey)) return redeemGumroad(req, res, rawKey, serverId);
 
     const code = normalizeKey(req.body?.key);
     if (!code) return res.status(400).json({ error: 'that is not a valid key' });
@@ -2154,6 +2065,57 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
+  // the update log behind the icon in the site header (updates/{auto id}: { title, body, by, at })
+  const updatesCache = { at: 0, value: null };
+
+  app.get('/api/updates', auth, async (_req, res) => {
+    try {
+      if (!updatesCache.value || Date.now() - updatesCache.at > 30 * 1000) {
+        const snap = await db.collection('updates').orderBy('at', 'desc').limit(50).get();
+        updatesCache.value = snap.docs.map((d) => ({ id: d.id, title: d.data().title || '', body: d.data().body || '', at: toUnix(d.data().at) }));
+        updatesCache.at = Date.now();
+      }
+      res.json({ updates: updatesCache.value });
+    } catch (err) {
+      console.error('[dashboard] update log read failed:', err.message);
+      res.status(500).json({ error: 'could not load updates' });
+    }
+  });
+
+  app.post('/api/admin/updates', auth, adminOnly, async (req, res) => {
+    const title = String(req.body?.title ?? '').trim();
+    const body = String(req.body?.body ?? '').trim();
+    if (!title || !body) return res.status(400).json({ error: 'write a title and the update first' });
+    if (title.length > 100) return res.status(400).json({ error: 'title is too long (max 100)' });
+    if (body.length > 2000) return res.status(400).json({ error: 'update is too long (max 2000)' });
+    try {
+      await db.collection('updates').add({ title, body, by: req.discord.user.id, at: new Date() });
+      updatesCache.value = null;
+      audit(req, 'update posted', title);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] update post failed:', err.message);
+      res.status(500).json({ error: 'could not post that update' });
+    }
+  });
+
+  app.delete('/api/admin/updates/:id', auth, adminOnly, async (req, res) => {
+    const id = req.params.id;
+    if (!/^[A-Za-z0-9]{1,40}$/.test(id)) return res.status(400).json({ error: 'invalid update' });
+    try {
+      const ref = db.collection('updates').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) return res.status(404).json({ error: 'that update does not exist' });
+      await ref.delete();
+      updatesCache.value = null;
+      audit(req, 'update deleted', String(snap.data().title || ''));
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] update delete failed:', err.message);
+      res.status(500).json({ error: 'could not delete that update' });
+    }
+  });
+
   // moves a license to another server. the terms allow one transfer per plan, so a second needs override.
   app.post('/api/admin/whitelist/:id/transfer', auth, adminOnly, async (req, res) => {
     const from = req.params.id;
@@ -2215,9 +2177,9 @@ function startDashboardApi({ db, running, support = null, port }) {
         moved.push(settingsRef);
       }
 
-      // closed tickets follow too, or their logs could no longer be opened from the dashboard
+      // closed tickets follow so the license owner keeps their logs, but they stay hidden from the new server's staff
       const closed = await db.collection('tickets').where('guildid', '==', from).where('status', '==', 'closed').get();
-      closed.docs.forEach((d) => ops.push((b) => b.update(d.ref, { guildid: to })));
+      closed.docs.forEach((d) => ops.push((b) => b.update(d.ref, { guildid: to, transferredfrom: d.data().transferredfrom || from })));
 
       await writeInChunks(ops);
 
@@ -2260,7 +2222,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       if (list.length === 0) return res.status(400).json({ error: 'there are no licenses to compensate' });
 
       const seconds = hours * 3600;
-      await writeInChunks(list.map((d) => (b) => b.update(d.ref, { expiresat: Number(d.data().expiresat) + seconds, updatedat: new Date() })));
+      await writeInChunks(list.map((d) => (b) => b.update(d.ref, { expiresat: FieldValue.increment(seconds), updatedat: new Date() })));
       audit(req, 'compensation', `+${hours}h for ${list.length} license(s): ${reason}`);
       await Promise.all(list.map((d) => logAction(d.id, req, 'time compensated', `+${hours} hour(s): ${reason}`)));
       res.json({ ok: true, count: list.length });
@@ -2318,11 +2280,10 @@ function startDashboardApi({ db, running, support = null, port }) {
     try {
       const countTickets = (status) => db.collection('tickets').where('status', '==', status).count().get();
       const monthAgo = new Date(Date.now() - 30 * 86400 * 1000);
-      const [wl, bl, keySnap, purchases, open, closed, recent] = await Promise.all([
+      const [wl, bl, keySnap, open, closed, recent] = await Promise.all([
         db.collection('whitelist').get(),
         db.collection('blacklist').get(),
         db.collection('keys').get(),
-        db.collection('gumroadredeems').count().get(),
         countTickets('open'),
         countTickets('closed'),
         db.collection('tickets').where('createdat', '>=', monthAgo).count().get(),
@@ -2360,7 +2321,6 @@ function startDashboardApi({ db, running, support = null, port }) {
         owners: owners.size,
         tickets: { open: open.data().count, closed: closed.data().count, last30: recent.data().count },
         keys,
-        purchases: purchases.data().count,
         blacklisted: bl.size,
       });
     } catch (err) {
@@ -2374,7 +2334,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     const id = req.params.id;
     if (!isSnowflake(id)) return res.status(400).json({ error: 'that is not a valid discord user id' });
     try {
-      const [profiles, blSnap, accessSnap, wl, ticketSnap, blockSnap, keySnap, purchaseSnap, auditSnap] = await Promise.all([
+      const [profiles, blSnap, accessSnap, wl, ticketSnap, blockSnap, keySnap, auditSnap] = await Promise.all([
         resolveUsers([id]),
         db.collection('blacklist').doc(id).get(),
         db.collection('panelaccess').doc(id).get(),
@@ -2382,7 +2342,6 @@ function startDashboardApi({ db, running, support = null, port }) {
         db.collection('tickets').where('userid', '==', id).get(),
         db.collection('blocks').where('userid', '==', id).get(),
         db.collection('keys').get(),
-        db.collection('gumroadredeems').where('userid', '==', id).get(),
         db.collection('auditlog').where('actor', '==', id).limit(100).get(),
       ]);
 
@@ -2421,7 +2380,6 @@ function startDashboardApi({ db, running, support = null, port }) {
         tickets: shown.map((t, i) => ({ ...t, notes: noteCounts[i].data().count })),
         blocks: blockSnap.docs.map((d) => ({ guildid: String(d.data().guildid || ''), guild: guildLabel(String(d.data().guildid || '')), blockedat: toUnix(d.data().blockedat) })),
         keys: redemptions,
-        purchases: purchaseSnap.docs.map((d) => ({ guildid: String(d.data().guildid || ''), days: d.data().days || 0, at: toUnix(d.data().at) })),
         activity: auditSnap.docs
           .map((d) => ({ id: d.id, action: d.data().action || '', detail: d.data().detail || '', at: toUnix(d.data().at) }))
           .sort((a, b) => (b.at || 0) - (a.at || 0)),
@@ -2466,7 +2424,7 @@ function startDashboardApi({ db, running, support = null, port }) {
 
   // erases a user's closed tickets: the transcript, the notes and the ticket itself. this cannot be undone.
   // open tickets are skipped because they still have a live channel. licenses, blocks, the blacklist and
-  // purchase records are kept: they are needed to run the service and to stop keys being reused.
+  // key records are kept: they are needed to run the service and to stop keys being reused.
   const deletingUsers = new Set();
   app.delete('/api/admin/users/:id/data', auth, adminOnly, primaryOnly, async (req, res) => {
     const id = req.params.id;
@@ -2535,40 +2493,6 @@ function startDashboardApi({ db, running, support = null, port }) {
 
   // works out what a key is worth without using it up. throws httpError when it cannot be used.
   async function resolveSetupKey(input, user) {
-    const raw = String(input ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-
-    // keys bought on gumroad
-    if (raw.length === 32 && /^[0-9A-F]+$/.test(raw)) {
-      const products = gumroadProducts();
-      if (products.length === 0) throw httpError(503, 'purchase keys are not set up yet, contact pixelequalsnil');
-      const licenseKey = raw.match(/.{8}/g).join('-');
-
-      let found = null;
-      let unreachable = 0;
-      for (const product of products) {
-        try {
-          const v = await gumroadVerify(product.id, licenseKey, false);
-          if (v.ok) {
-            found = { product, purchase: v.data.purchase || {} };
-            break;
-          }
-        } catch {
-          unreachable += 1;
-        }
-      }
-      if (!found) {
-        if (unreachable === products.length) throw httpError(502, 'could not reach gumroad, try again in a moment');
-        throw httpError(404, 'that key is not valid');
-      }
-      const { product, purchase } = found;
-      if (purchase.refunded || purchase.chargebacked || purchase.disputed) throw httpError(403, 'that purchase was refunded or disputed');
-
-      const claimRef = db.collection('gumroadredeems').doc(crypto.createHash('sha256').update(licenseKey).digest('hex'));
-      if ((await claimRef.get()).exists) throw httpError(410, 'that key has already been redeemed');
-      return { kind: 'gumroad', licenseKey, product, purchase, claimRef, duration: Math.round(product.days * 86400) };
-    }
-
-    // our own keys
     const code = normalizeKey(input);
     if (!code) throw httpError(400, 'that is not a valid key');
     const keyRef = db.collection('keys').doc(code);
@@ -2577,7 +2501,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     const key = snap.data();
     if ((key.uses || 0) >= (key.maxuses || 1)) throw httpError(410, 'that key has already been used up');
     if ((key.redeemedby || []).some((r) => String(r.userid) === user.id)) throw httpError(409, 'you have already redeemed this key');
-    return { kind: 'internal', code, keyRef, duration: Number(key.duration) };
+    return { code, keyRef, duration: Number(key.duration) };
   }
 
   // step 1: is the key good, and how much time does it give
@@ -2728,37 +2652,21 @@ function startDashboardApi({ db, running, support = null, port }) {
 
       await db.runTransaction(async (tx) => {
         // the key is checked again inside the transaction so two people cannot use the same one
-        let keyData = null;
-        if (key.kind === 'internal') {
-          const keySnap = await tx.get(key.keyRef);
-          if (!keySnap.exists) throw httpError(404, 'that key is not valid');
-          keyData = keySnap.data();
-          if ((keyData.uses || 0) >= (keyData.maxuses || 1)) throw httpError(410, 'that key has already been used up');
-          if ((keyData.redeemedby || []).some((r) => String(r.userid) === user.id)) throw httpError(409, 'you have already redeemed this key');
-        } else if ((await tx.get(key.claimRef)).exists) {
-          throw httpError(410, 'that key has already been redeemed');
-        }
+        const keySnap = await tx.get(key.keyRef);
+        if (!keySnap.exists) throw httpError(404, 'that key is not valid');
+        const keyData = keySnap.data();
+        if ((keyData.uses || 0) >= (keyData.maxuses || 1)) throw httpError(410, 'that key has already been used up');
+        if ((keyData.redeemedby || []).some((r) => String(r.userid) === user.id)) throw httpError(409, 'you have already redeemed this key');
 
         if ((await tx.get(licRef)).exists) throw httpError(409, 'this server is already set up. use the redeem tab to add time');
         const [bg, bo] = await Promise.all([tx.get(db.collection('blacklist').doc(serverId)), tx.get(db.collection('blacklist').doc(user.id))]);
         if (bg.exists || bo.exists) throw httpError(403, 'this server or account is blacklisted');
 
         const expiresat = unixNow() + key.duration;
-        if (key.kind === 'internal') {
-          tx.update(key.keyRef, {
-            uses: (keyData.uses || 0) + 1,
-            redeemedby: [...(keyData.redeemedby || []), { userid: user.id, guildid: serverId, at: new Date() }],
-          });
-        } else {
-          tx.set(key.claimRef, {
-            userid: user.id,
-            guildid: serverId,
-            productid: key.product.id,
-            saleid: key.purchase.sale_id || key.purchase.id || null,
-            days: key.product.days,
-            at: new Date(),
-          });
-        }
+        tx.update(key.keyRef, {
+          uses: (keyData.uses || 0) + 1,
+          redeemedby: [...(keyData.redeemedby || []), { userid: user.id, guildid: serverId, at: new Date() }],
+        });
 
         tx.set(licRef, {
           guildid: serverId,
@@ -2787,7 +2695,6 @@ function startDashboardApi({ db, running, support = null, port }) {
         );
       });
 
-      if (key.kind === 'gumroad') gumroadVerify(key.product.id, key.licenseKey, true).catch(() => {});
       console.log(`[dashboard] self service setup by ${user.id} for guild ${serverId}`);
       audit(req, 'self-service setup', `${serverId} set up by ${user.id}, ${Math.round(key.duration / 86400)} day(s)`);
       logAction(serverId, req, 'setup', `modmail set up for ${Math.round(key.duration / 86400)} day(s)`);
@@ -2817,7 +2724,16 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
-  const server = app.listen(listenPort, () => console.log(`[dashboard] api listening on :${listenPort}`));
+  // bad request bodies and anything unexpected end here, so no error details ever reach the visitor
+  app.use((err, _req, res, next) => {
+    if (res.headersSent) return next(err);
+    const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+    if (status === 500) console.error('[dashboard] unhandled error:', err);
+    res.status(status).json({ error: status === 500 ? 'something went wrong' : status === 413 ? 'that request is too large' : 'that request could not be read' });
+  });
+
+  // this machine only: cloudflared runs here too, so the tunnel is the one way in
+  const server = app.listen(listenPort, '127.0.0.1', () => console.log(`[dashboard] api listening on 127.0.0.1:${listenPort}`));
   return server;
 }
 

@@ -591,5 +591,7 @@ async function shutdown() {
   await control.destroy();
   process.exit(0);
 }
+// every customer's bot lives in this process, so one missed error must not take them all down
+process.on('unhandledRejection', (err) => console.error('[process] unhandled rejection:', err));
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
