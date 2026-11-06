@@ -9,7 +9,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
-const { createModmailInstance } = require('./modmail');
+const { createModmailInstance, NOTE_MAX_LENGTH } = require('./modmail');
 
 const DISCORD_API = 'https://discord.com/api/v10';
 const ADMINISTRATOR = 0x8n;
@@ -684,26 +684,37 @@ function startDashboardApi({ db, running, support = null, port }) {
   // transcripts live in a private github repo. the browser never talks to github: it asks this api,
   // which checks the user manages the ticket's server and then reads the file with GITHUB_TOKEN.
 
-  // loads one ticket's log after making sure this user may see it
-  async function readLogFor(req, ticketId) {
+  // makes sure this user may see a ticket. licenseStatus is null when the server has no license doc.
+  async function ticketAccess(req, ticketId) {
     const ticketSnap = await db.collection('tickets').doc(ticketId).get();
     if (!ticketSnap.exists) return { status: 404, error: 'ticket not found' };
 
     const guildId = String(ticketSnap.data().guildid || '');
     const isAdmin = await isPanelAdmin(req.discord.user.id);
+    const licSnap = await db.collection('whitelist').doc(guildId).get();
+    const lic = licSnap.exists ? normalize(guildId, licSnap.data()) : null;
+
     if (!isAdmin) {
       const guild = req.discord.guilds.find((g) => g.id === guildId);
-      const licSnap = await db.collection('whitelist').doc(guildId).get();
-      const isLicenseOwner = licSnap.exists && normalize(guildId, licSnap.data()).ownerid === req.discord.user.id;
+      const isLicenseOwner = lic?.ownerid === req.discord.user.id;
       if (!isLicenseOwner && !(guild && canManage(guild))) return { status: 403, error: 'you do not manage this server' };
-      if (licSnap.exists) {
-        const lic = normalize(guildId, licSnap.data());
-        const blacklist = await loadBlacklistedIds(new Map([[guildId, lic]]));
-        if (licenseView(guildId, lic, blacklist, unixNow()).status === 'blacklisted') {
-          return { status: 403, error: 'this server is blacklisted' };
-        }
-      }
     }
+
+    let licenseStatus = null;
+    if (lic) {
+      const blacklist = await loadBlacklistedIds(new Map([[guildId, lic]]));
+      licenseStatus = licenseView(guildId, lic, blacklist, unixNow()).status;
+      if (!isAdmin && licenseStatus === 'blacklisted') return { status: 403, error: 'this server is blacklisted' };
+    }
+
+    return { status: 200, guildId, licenseStatus };
+  }
+
+  // loads one ticket's log after making sure this user may see it
+  async function readLogFor(req, ticketId) {
+    const access = await ticketAccess(req, ticketId);
+    if (access.status !== 200) return access;
+    const { guildId } = access;
 
     const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
     if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) return { status: 503, error: 'log storage is not configured' };
@@ -825,6 +836,58 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] log read failed:', err.message);
       res.status(500).json({ error: 'could not load the transcript' });
+    }
+  });
+
+  /* ---------------- ticket notes (the same docs ?note creates) ---------------- */
+  // tickets/{ticketId}/notes/{auto id}: { text, authorid, authorname, at }
+
+  const noteView = (id, x) => ({
+    id,
+    text: x.text,
+    authorid: x.authorid,
+    authorname: x.authorname,
+    at: x.at instanceof Date ? Math.floor(x.at.getTime() / 1000) : toUnix(x.at),
+  });
+
+  // oldest first, same order as ?notes
+  app.get('/api/tickets/:ticketId/notes', auth, async (req, res) => {
+    const ticketId = req.params.ticketId;
+    if (!isSnowflake(ticketId)) return res.status(400).json({ error: 'invalid ticket id' });
+    try {
+      const access = await ticketAccess(req, ticketId);
+      if (access.status !== 200) return res.status(access.status).json({ error: access.error });
+
+      const snap = await db.collection('tickets').doc(ticketId).collection('notes').orderBy('at', 'asc').get();
+      res.json({ notes: snap.docs.map((d) => noteView(d.id, d.data())) });
+    } catch (err) {
+      console.error('[dashboard] note list failed:', err.message);
+      res.status(500).json({ error: 'could not load notes' });
+    }
+  });
+
+  app.post('/api/tickets/:ticketId/notes', auth, async (req, res) => {
+    const ticketId = req.params.ticketId;
+    if (!isSnowflake(ticketId)) return res.status(400).json({ error: 'invalid ticket id' });
+
+    const text = String(req.body?.text ?? '').trim();
+    if (!text) return res.status(400).json({ error: 'note text is required' });
+    if (text.length > NOTE_MAX_LENGTH) return res.status(400).json({ error: `notes can be up to ${NOTE_MAX_LENGTH} characters` });
+
+    try {
+      const access = await ticketAccess(req, ticketId);
+      if (access.status !== 200) return res.status(access.status).json({ error: access.error });
+      if (access.licenseStatus === 'expired' || access.licenseStatus === 'blacklisted') {
+        return res.status(403).json({ error: `locked while the license is ${access.licenseStatus}` });
+      }
+
+      const note = { text, authorid: req.discord.user.id, authorname: req.discord.user.username, at: new Date() };
+      const ref = await db.collection('tickets').doc(ticketId).collection('notes').add(note);
+      await logAction(access.guildId, req, 'ticket note added', `ticket ${ticketId}`);
+      res.status(201).json({ note: noteView(ref.id, note) });
+    } catch (err) {
+      console.error('[dashboard] note save failed:', err.message);
+      res.status(500).json({ error: 'could not save the note' });
     }
   });
 

@@ -193,6 +193,11 @@ async function fetchallmessages(channel) {
   return all.reverse();
 }
 
+// staff notes live at tickets/{ticketId}/notes/{auto id}: { text, authorid, authorname, at }.
+// they stay in firestore after the ticket closes, so the dashboard can still read them.
+const NOTE_MAX_LENGTH = 1000;
+const NOTES_PAGE_LENGTH = 3500; // embed descriptions stop at 4096
+
 function createModmailInstance({ db, guildId, client: externalClient = null }) {
   const client = externalClient || new Client({
     intents: [
@@ -889,9 +894,77 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     return false;
   }
 
+  async function sendpages(message, settings, title, pages) {
+    let currentPage = 0;
+
+    const getPagePayload = (page, disableAll = false) => {
+      const footer = pages.length > 1 ? `\n\n*page ${page + 1} of ${pages.length}*` : '';
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('prev_page').setLabel('←').setStyle(ButtonStyle.Primary).setDisabled(disableAll || page === 0),
+        new ButtonBuilder().setCustomId('next_page').setLabel('→').setStyle(ButtonStyle.Primary).setDisabled(disableAll || page === pages.length - 1)
+      );
+      return {
+        embeds: [buildconfigembed(title, `${pages[page]}${footer}`, settings.colors.alert)],
+        components: pages.length > 1 ? [row] : [],
+      };
+    };
+
+    const response = await message.reply(getPagePayload(currentPage)).catch(() => null);
+    if (!response || pages.length <= 1) return;
+
+    const collector = response.createMessageComponentCollector({ componentType: ComponentType.Button, time: 120000 });
+    collector.on('collect', async (i) => {
+      if (i.user.id !== message.author.id) {
+        return i.reply({ content: 'you cannot use these controls.', flags: MessageFlags.Ephemeral }).catch(() => null);
+      }
+      if (i.customId === 'prev_page' && currentPage > 0) currentPage--;
+      else if (i.customId === 'next_page' && currentPage < pages.length - 1) currentPage++;
+      await i.update(getPagePayload(currentPage)).catch(() => null);
+    });
+    collector.on('end', async () => {
+      await response.edit(getPagePayload(currentPage, true)).catch(() => null);
+    });
+  }
+
   async function handleTicketCommand(message, command, args, settings, targetuser, member, activePrefix) {
     const p = settings.prefix;
     const usage = (title, text) => info(message, settings, title, text);
+
+    if (command === 'note') {
+      const text = args.join(' ').trim();
+      if (!text) return usage('note error', `usage: \`${p}note <text>\``);
+      if (text.length > NOTE_MAX_LENGTH) {
+        return usage('note error', `notes can be up to ${NOTE_MAX_LENGTH} characters. yours is ${text.length}.`);
+      }
+
+      await db.collection('tickets').doc(message.channel.id).collection('notes').add({
+        text,
+        authorid: message.author.id,
+        authorname: message.author.username,
+        at: new Date(),
+      });
+      return usage('note saved', `run \`${p}notes\` to see the notes on this ticket.`);
+    }
+
+    if (command === 'notes') {
+      const snap = await db.collection('tickets').doc(message.channel.id).collection('notes').orderBy('at', 'asc').get();
+      if (snap.empty) return usage('notes', `no notes on this ticket yet. add one with \`${p}note <text>\`.`);
+
+      const pages = [];
+      let page = '';
+      snap.docs.forEach((d, index) => {
+        const note = d.data();
+        const entry = `**${index + 1}.** <@${note.authorid}> • <t:${Math.floor(note.at.toMillis() / 1000)}:R>\n${note.text}`;
+        if (page && page.length + entry.length + 2 > NOTES_PAGE_LENGTH) {
+          pages.push(page);
+          page = '';
+        }
+        page += page ? `\n\n${entry}` : entry;
+      });
+      pages.push(page);
+
+      return sendpages(message, settings, `ticket notes (${snap.size})`, pages);
+    }
 
     if (command === 'delete') {
       const targetMsgId = args[0];
@@ -1619,4 +1692,4 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   return { client, guildId, start, stop };
 }
 
-module.exports = { createModmailInstance, statusCommandJSON };
+module.exports = { createModmailInstance, statusCommandJSON, NOTE_MAX_LENGTH };
