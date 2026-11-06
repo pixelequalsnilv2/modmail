@@ -302,8 +302,8 @@ function startDashboardApi({ db, running, support = null, port }) {
           return {
             id,
             name: guild?.name || `server ${id.slice(0, 6)}`,
-            icon: guild?.icon ? `https://cdn.discordapp.com/icons/${id}/${guild.icon}.png?size=128` : null,
-            role: isSupport(id) ? 'main server' : lic.ownerid === user.id ? 'license owner' : 'server manager',
+            icon: guild?.icon ? `https://.discordapp.com/icons/${id}/${guild.icon}.png?size=128` : null,
+            role: isSupport(id) ? 'portal' : lic.ownerid === user.id ? 'owner' : ' admin',
             openTickets,
             ...view,
           };
@@ -480,7 +480,7 @@ function startDashboardApi({ db, running, support = null, port }) {
 
   // only the admins from .env (DASHBOARD_ADMIN_IDS) can add or remove other panel users
   function primaryOnly(req, res, next) {
-    if (!ADMIN_IDS.has(req.discord.user.id)) return res.status(403).json({ error: 'only primary admins can do that' });
+    if (!ADMIN_IDS.has(req.discord.user.id)) return res.status(403).json({ error: 'only admins can do that' });
     next();
   }
 
@@ -551,7 +551,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     const expires = Number(req.body.expires);
 
     const support = (process.env.SUPPORT_GUILD_ID || '').trim();
-    if (support && guildId === support) return bad('that is your support server, it already runs on the control bot');
+    if (support && guildId === support) return bad('it already runs on the control bot');
 
     try {
       const [g, o] = await db.getAll(db.collection('blacklist').doc(guildId), db.collection('blacklist').doc(ownerId));
