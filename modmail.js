@@ -1245,23 +1245,29 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
 `;
 
+    // message text comes from ticket users, so nothing in it may read as markup in the saved file.
+    // the website decodes these same characters in transcript.js.
+    const escapeTranscript = (str) =>
+      String(str).replace(/[&<>"{}`]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '{': '&#123;', '}': '&#125;', '`': '&#96;' })[c]);
+
     const cleanDiscordText = (str) => {
       if (!str) return '';
-      return str
-        .replace(/<@&?\d+>/g, '[mention]')
-        .replace(/<t:(\d+):?[A-Za-z]?>/g, (_, p1) => new Date(p1 * 1000).toLocaleString())
-        .replace(/`/g, '\\`');
+      return escapeTranscript(
+        str
+          .replace(/<@&?\d+>/g, '[mention]')
+          .replace(/<t:(\d+):?[A-Za-z]?>/g, (_, p1) => new Date(p1 * 1000).toLocaleString())
+      );
     };
 
     for (const msg of messageHistory) {
       const authorName = cleanDiscordText(msg.authorTag || 'user').toLowerCase();
-      const avatar = msg.avatarURL || 'https://cdn.discordapp.com/embed/avatars/0.png';
+      const avatar = escapeTranscript(msg.avatarURL || 'https://cdn.discordapp.com/embed/avatars/0.png');
       const timestamp = msg.timestamp ? new Date(msg.timestamp).toLocaleString() : 'unknown';
 
       mdxContent += `<DiscordMessage author="${authorName}" avatar="${avatar}" bot={${Boolean(msg.isBot)}} internal={${Boolean(msg.isInternal)}} timestamp="${timestamp}">\n`;
       if (msg.content) mdxContent += `  ${cleanDiscordText(msg.content).toLowerCase()}\n`;
       for (const att of msg.attachments || []) {
-        mdxContent += `  <div className="mt-2"><img src="${att}" alt="attachment" className="max-w-[200px] max-h-[200px] rounded-lg object-contain bg-[#111214]" /></div>\n`;
+        mdxContent += `  <div className="mt-2"><img src="${escapeTranscript(att)}" alt="attachment" className="max-w-[200px] max-h-[200px] rounded-lg object-contain bg-[#111214]" /></div>\n`;
       }
       mdxContent += `</DiscordMessage>\n\n`;
     }
