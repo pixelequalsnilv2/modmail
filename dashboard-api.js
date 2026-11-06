@@ -1148,6 +1148,42 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
+  // makes a customer's bot leave its server. the license and the bot process are left alone,
+  // so inviting the bot back is all it takes to undo this.
+  app.post('/api/servers/:id/kick', auth, serverAccess, writable, async (req, res) => {
+    const id = req.license.id;
+    // the main server runs on the control bot, which every license depends on
+    if (isSupport(id)) return res.status(400).json({ error: 'the main server bot cannot be kicked' });
+    if (restarting.has(id)) return res.status(409).json({ error: 'this bot is restarting, try again in a moment' });
+
+    let token;
+    try {
+      token = decryptToken(req.license.lic.tokenenc);
+    } catch {
+      return res.status(500).json({ error: 'the saved bot token could not be read, contact the bot owner' });
+    }
+
+    try {
+      const r = await fetch(`${DISCORD_API}/users/@me/guilds/${id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bot ${token}` },
+      });
+      if (r.status === 404) return res.status(404).json({ error: 'the bot is not in this server' });
+      if (r.status === 401) return res.status(502).json({ error: 'the saved bot token no longer works' });
+      if (!r.ok) {
+        console.error(`[dashboard] kick failed for ${id}: discord ${r.status}`);
+        return res.status(502).json({ error: 'discord would not remove the bot, try again shortly' });
+      }
+      console.log(`[dashboard] bot kicked from guild ${id} by ${req.discord.user.id}`);
+      recordEvent(id, 'kick', req.discord.user.id);
+      logAction(id, req, 'bot kicked', 'bot removed from the server');
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] kick error:', err.message);
+      res.status(500).json({ error: 'could not remove the bot' });
+    }
+  });
+
   /* ---------------- status page ---------------- */
 
   // restart history, kept in firestore so it survives api restarts (statusevents/{auto id})
@@ -1299,6 +1335,7 @@ function startDashboardApi({ db, running, support = null, port }) {
           name: guild?.name || `server ${id.slice(0, 6)}`,
           icon: guild?.icon ? `https://cdn.discordapp.com/icons/${id}/${guild.icon}.png?size=128` : null,
           license: view.status,
+          main: isSupport(id),
           state,
           connected,
           ping,
