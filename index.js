@@ -19,6 +19,7 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
 const { createModmailInstance, statusCommandJSON } = require('./modmail');
 const { startDashboardApi } = require('./dashboard-api');
+const { createOutageMonitor } = require('./outage-monitor');
 
 const serviceAccount = require('./serviceaccountkey.json');
 initializeApp({ credential: cert(serviceAccount) });
@@ -295,6 +296,37 @@ async function reconcile(guildId) {
   }
 }
 
+// every bot that should be running right now, for the outage monitor
+function botHealth() {
+  const now = unixNow();
+  return [...licenses.values()]
+    .filter((lic) => !isBlacklisted(lic) && lic.expiresat > now)
+    .map((lic) => {
+      const client = running.get(lic.guildid)?.instance.client;
+      return {
+        id: lic.guildid,
+        name: client?.guilds?.cache?.get(lic.guildid)?.name ?? 'unknown server',
+        up: Boolean(client?.isReady()),
+        error: lic.lasterror,
+      };
+    });
+}
+
+// outage alerts are sent by the main bot. this only throws if nobody got the alert, so it is tried again.
+async function alertOwners(embed) {
+  let sent = 0;
+  for (const id of OWNER_IDS) {
+    try {
+      const owner = await control.users.fetch(id);
+      await owner.send({ embeds: [embed] });
+      sent += 1;
+    } catch (err) {
+      console.warn(`[outage] could not dm owner ${id}: ${err.message}`);
+    }
+  }
+  if (sent === 0) throw new Error('no owner could be alerted');
+}
+
 async function reconcileAll() {
   const ids = new Set([...licenses.keys(), ...running.keys()]);
   await Promise.all([...ids].map((id) => reconcile(id)));
@@ -540,7 +572,12 @@ control.on(Events.InteractionCreate, async (i) => {
   db.collection('whitelist').onSnapshot((snap) => snap.docChanges().forEach((c) => reconcile(c.doc.id)));
   db.collection('blacklist').onSnapshot(() => reconcileAll());
 
-  setInterval(() => reconcileAll().catch((e) => console.error('[tick] error:', e)), TICK_MS);
+  const outages = createOutageMonitor({ send: alertOwners });
+  setInterval(() => {
+    reconcileAll()
+      .then(() => outages.check(botHealth()))
+      .catch((e) => console.error('[tick] error:', e));
+  }, TICK_MS);
 })().catch((err) => {
   console.error('fatal startup error:', err);
   process.exit(1);

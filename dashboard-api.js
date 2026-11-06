@@ -520,6 +520,8 @@ function startDashboardApi({ db, running, support = null, port }) {
             name: clientFor(d.id)?.guilds?.cache?.get(d.id)?.name ?? null,
             ownerid: lic.ownerid,
             botid: lic.botid || null,
+            transfers: Number(lic.transfers) || 0,
+            lastreminder: toUnix(lic.lastreminderat),
             lasterror: lic.lasterror || null,
             ...licenseView(d.id, lic, blacklistIds, now),
           };
@@ -2103,6 +2105,406 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] action log read failed:', err.message);
       res.status(500).json({ error: 'could not load the action log' });
+    }
+  });
+
+  /* ---------------- owner tools: maintenance, transfers, compensation, reminders, stats, customers ---------------- */
+
+  // writes in groups, because a firestore batch is limited to 500 operations
+  async function writeInChunks(ops) {
+    for (let i = 0; i < ops.length; i += 400) {
+      const batch = db.batch();
+      ops.slice(i, i + 400).forEach((op) => op(batch));
+      await batch.commit();
+    }
+  }
+
+  // maintenance banner. the read is public because the banner also shows on the login page.
+  const maintenanceRef = db.collection('config').doc('maintenance');
+  const maintenanceCache = { at: 0, value: { enabled: false, message: '' } };
+
+  app.get('/api/maintenance', async (_req, res) => {
+    try {
+      if (Date.now() - maintenanceCache.at > 15 * 1000) {
+        const x = (await maintenanceRef.get()).data() || {};
+        maintenanceCache.value = { enabled: x.enabled === true, message: typeof x.message === 'string' ? x.message : '' };
+        maintenanceCache.at = Date.now();
+      }
+      res.json(maintenanceCache.value);
+    } catch (err) {
+      console.warn('[dashboard] maintenance read failed:', err.message);
+      res.json(maintenanceCache.value);
+    }
+  });
+
+  app.put('/api/admin/maintenance', auth, adminOnly, async (req, res) => {
+    const enabled = req.body?.enabled === true;
+    const message = String(req.body?.message ?? '').trim();
+    if (enabled && !message) return res.status(400).json({ error: 'write a message for the banner first' });
+    if (message.length > 300) return res.status(400).json({ error: 'message is too long (max 300)' });
+    try {
+      await maintenanceRef.set({ enabled, message, updatedby: req.discord.user.id, updatedat: new Date() });
+      maintenanceCache.value = { enabled, message };
+      maintenanceCache.at = Date.now();
+      audit(req, 'maintenance', enabled ? `turned on: ${message.slice(0, 120)}` : 'turned off');
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] maintenance save failed:', err.message);
+      res.status(500).json({ error: 'could not save maintenance mode' });
+    }
+  });
+
+  // moves a license to another server. the terms allow one transfer per plan, so a second needs override.
+  app.post('/api/admin/whitelist/:id/transfer', auth, adminOnly, async (req, res) => {
+    const from = req.params.id;
+    const to = String(req.body?.guildId ?? '').trim();
+    const bad = (msg) => res.status(400).json({ error: msg });
+    if (!isSnowflake(from) || !isSnowflake(to)) return bad('enter a valid server id');
+    if (from === to) return bad('that is the same server');
+    if (isSupport(to)) return bad('that server cannot be used');
+
+    try {
+      const fromRef = db.collection('whitelist').doc(from);
+      const toRef = db.collection('whitelist').doc(to);
+      const [fromSnap, toSnap] = await db.getAll(fromRef, toRef);
+      if (!fromSnap.exists) return res.status(404).json({ error: 'that server is not whitelisted' });
+      if (toSnap.exists) return res.status(409).json({ error: 'the new server already has a license' });
+
+      const lic = normalize(from, fromSnap.data());
+      const used = Number(lic.transfers) || 0;
+      if (used >= 1 && req.body?.override !== true) return res.status(409).json({ error: 'this plan has already used its transfer' });
+
+      const listed = await db.getAll(...[from, to, lic.ownerid || '0'].map((id) => db.collection('blacklist').doc(id)));
+      if (listed.some((s) => s.exists)) return res.status(403).json({ error: 'that server or owner is blacklisted' });
+
+      // the bot leaves the old server's channels behind, so open tickets would be stranded
+      const open = await db.collection('tickets').where('guildid', '==', from).where('status', '==', 'open').count().get();
+      if (open.data().count > 0) return res.status(409).json({ error: `close the ${open.data().count} open ticket(s) on the old server first` });
+
+      let token;
+      try {
+        token = decryptToken(lic.tokenenc);
+      } catch {
+        return res.status(500).json({ error: 'the saved bot token could not be read' });
+      }
+      let target;
+      try {
+        target = await discordAsBot(`/guilds/${to}`, token);
+      } catch {
+        return bad('invite the bot to the new server first');
+      }
+
+      // saved messages, titles and blocks move with the license. their ids start with the server id.
+      const ops = [];
+      const moved = [];
+      for (const name of ['messages', 'titles', 'blocks']) {
+        const snap = await db.collection(name).where('guildid', '==', from).get();
+        for (const d of snap.docs) {
+          const next = db.collection(name).doc(`${to}${d.id.slice(from.length)}`);
+          ops.push((b) => b.set(next, { ...d.data(), guildid: to }));
+          moved.push(d.ref);
+        }
+      }
+
+      // channel and role ids belong to the old server, so everything except those carries over
+      const settingsRef = db.collection('settings').doc(from);
+      const settingsSnap = await settingsRef.get();
+      if (settingsSnap.exists) {
+        const { modcategoryid, modroleid, modmaillogchannelid, imagelogchannelid, staffroles, ...kept } = settingsSnap.data();
+        ops.push((b) => b.set(db.collection('settings').doc(to), kept, { merge: true }));
+        moved.push(settingsRef);
+      }
+
+      // closed tickets follow too, or their logs could no longer be opened from the dashboard
+      const closed = await db.collection('tickets').where('guildid', '==', from).where('status', '==', 'closed').get();
+      closed.docs.forEach((d) => ops.push((b) => b.update(d.ref, { guildid: to })));
+
+      await writeInChunks(ops);
+
+      // license last and in one step, so the bot can never run on both servers from one license
+      await db.runTransaction(async (tx) => {
+        const [src, dst] = [await tx.get(fromRef), await tx.get(toRef)];
+        if (!src.exists) throw httpError(404, 'that server is not whitelisted');
+        if (dst.exists) throw httpError(409, 'the new server already has a license');
+        tx.set(toRef, { ...src.data(), guildid: to, transfers: used + 1, transferredfrom: from, updatedat: new Date() });
+        tx.delete(fromRef);
+      });
+
+      await writeInChunks(moved.map((ref) => (b) => b.delete(ref)));
+
+      audit(req, 'license transfer', `${from} to ${to} (transfer ${used + 1})`);
+      logAction(to, req, 'license transferred', `moved from server ${from}`);
+      res.json({ ok: true, serverName: target.name });
+    } catch (err) {
+      if (err.status) return res.status(err.status).json({ error: err.message });
+      console.error('[dashboard] transfer failed:', err.message);
+      res.status(500).json({ error: 'could not transfer that license' });
+    }
+  });
+
+  // adds time to every running license, for downtime that was our fault
+  app.post('/api/admin/compensate', auth, adminOnly, async (req, res) => {
+    const hours = Number(req.body?.hours);
+    const reason = String(req.body?.reason ?? '').trim().slice(0, 120);
+    if (!Number.isInteger(hours) || hours < 1 || hours > 720) return res.status(400).json({ error: 'hours must be between 1 and 720' });
+    if (!reason) return res.status(400).json({ error: 'give a reason' });
+
+    try {
+      const [wl, bl] = await Promise.all([db.collection('whitelist').get(), db.collection('blacklist').get()]);
+      const blacklistIds = new Set(bl.docs.map((d) => d.id));
+      const now = unixNow();
+      const list = wl.docs.filter((d) => {
+        const view = licenseView(d.id, normalize(d.id, d.data()), blacklistIds, now);
+        return !view.lifetime && (view.status === 'active' || view.status === 'error');
+      });
+      if (list.length === 0) return res.status(400).json({ error: 'there are no licenses to compensate' });
+
+      const seconds = hours * 3600;
+      await writeInChunks(list.map((d) => (b) => b.update(d.ref, { expiresat: Number(d.data().expiresat) + seconds, updatedat: new Date() })));
+      audit(req, 'compensation', `+${hours}h for ${list.length} license(s): ${reason}`);
+      await Promise.all(list.map((d) => logAction(d.id, req, 'time compensated', `+${hours} hour(s): ${reason}`)));
+      res.json({ ok: true, count: list.length });
+    } catch (err) {
+      console.error('[dashboard] compensate failed:', err.message);
+      res.status(500).json({ error: 'could not add the time' });
+    }
+  });
+
+  // dm one owner about their license, through their own bot or the main bot if that fails
+  app.post('/api/admin/whitelist/:id/remind', auth, adminOnly, async (req, res) => {
+    const id = req.params.id;
+    if (!isSnowflake(id)) return res.status(400).json({ error: 'invalid server id' });
+    try {
+      const ref = db.collection('whitelist').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) return res.status(404).json({ error: 'that server is not whitelisted' });
+      const lic = normalize(id, snap.data());
+      if (!lic.ownerid) return res.status(400).json({ error: 'this license has no owner' });
+
+      const last = toUnix(lic.lastreminderat);
+      if (last && unixNow() - last < 3600) return res.status(429).json({ error: 'this owner was reminded in the last hour' });
+
+      const expiresat = Number(lic.expiresat);
+      const embed = {
+        title: 'modmail renewal reminder',
+        description: `your modmail subscription for server \`${id}\` expires <t:${expiresat}:R> (<t:${expiresat}:F>).\n\nonce it expires modmail will stop working. ${process.env.RENEW_MESSAGE || 'please contact the bot owner to renew.'}`,
+        color: 0x5865f2,
+      };
+
+      let sent = false;
+      for (const client of [clientFor(id), support?.client]) {
+        if (!client?.isReady?.()) continue;
+        try {
+          const owner = await client.users.fetch(lic.ownerid);
+          await owner.send({ embeds: [embed] });
+          sent = true;
+          break;
+        } catch (err) {
+          console.warn(`[dashboard] reminder dm for ${id} failed: ${err.message}`);
+        }
+      }
+      if (!sent) return res.status(502).json({ error: 'could not dm that owner, their dms may be closed' });
+
+      await ref.set({ lastreminderat: new Date() }, { merge: true });
+      audit(req, 'reminder sent', `${id} owner ${lic.ownerid}`);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] reminder failed:', err.message);
+      res.status(500).json({ error: 'could not send the reminder' });
+    }
+  });
+
+  app.get('/api/admin/stats', auth, adminOnly, async (_req, res) => {
+    try {
+      const countTickets = (status) => db.collection('tickets').where('status', '==', status).count().get();
+      const monthAgo = new Date(Date.now() - 30 * 86400 * 1000);
+      const [wl, bl, keySnap, purchases, open, closed, recent] = await Promise.all([
+        db.collection('whitelist').get(),
+        db.collection('blacklist').get(),
+        db.collection('keys').get(),
+        db.collection('gumroadredeems').count().get(),
+        countTickets('open'),
+        countTickets('closed'),
+        db.collection('tickets').where('createdat', '>=', monthAgo).count().get(),
+      ]);
+
+      const blacklistIds = new Set(bl.docs.map((d) => d.id));
+      const now = unixNow();
+      const licenses = { total: wl.size, active: 0, expired: 0, blacklisted: 0, error: 0, lifetime: 0, online: 0, expiring7: 0, expiring30: 0, new30: 0, selfservice: 0 };
+      const owners = new Set();
+
+      wl.docs.forEach((d) => {
+        const lic = normalize(d.id, d.data());
+        const view = licenseView(d.id, lic, blacklistIds, now);
+        licenses[view.status] += 1;
+        if (view.lifetime) licenses.lifetime += 1;
+        if (view.online) licenses.online += 1;
+        if (lic.ownerid) owners.add(lic.ownerid);
+        if (lic.source === 'self-service') licenses.selfservice += 1;
+        if ((toUnix(lic.createdat) || 0) >= now - 30 * 86400) licenses.new30 += 1;
+        if (!view.lifetime && (view.status === 'active' || view.status === 'error')) {
+          if (view.expiresat - now <= 7 * 86400) licenses.expiring7 += 1;
+          if (view.expiresat - now <= 30 * 86400) licenses.expiring30 += 1;
+        }
+      });
+
+      const keys = { total: keySnap.size, unused: 0, redemptions: 0 };
+      keySnap.docs.forEach((d) => {
+        const x = d.data();
+        keys.redemptions += x.uses || 0;
+        if ((x.uses || 0) < (x.maxuses || 1)) keys.unused += 1;
+      });
+
+      res.json({
+        licenses,
+        owners: owners.size,
+        tickets: { open: open.data().count, closed: closed.data().count, last30: recent.data().count },
+        keys,
+        purchases: purchases.data().count,
+        blacklisted: bl.size,
+      });
+    } catch (err) {
+      console.error('[dashboard] stats failed:', err.message);
+      res.status(500).json({ error: 'could not load statistics' });
+    }
+  });
+
+  // everything we hold about one discord user. never returns tokenenc.
+  app.get('/api/admin/users/:id', auth, adminOnly, async (req, res) => {
+    const id = req.params.id;
+    if (!isSnowflake(id)) return res.status(400).json({ error: 'that is not a valid discord user id' });
+    try {
+      const [profiles, blSnap, accessSnap, wl, ticketSnap, blockSnap, keySnap, purchaseSnap, auditSnap] = await Promise.all([
+        resolveUsers([id]),
+        db.collection('blacklist').doc(id).get(),
+        db.collection('panelaccess').doc(id).get(),
+        db.collection('whitelist').where('ownerid', '==', id).get(),
+        db.collection('tickets').where('userid', '==', id).get(),
+        db.collection('blocks').where('userid', '==', id).get(),
+        db.collection('keys').get(),
+        db.collection('gumroadredeems').where('userid', '==', id).get(),
+        db.collection('auditlog').where('actor', '==', id).limit(100).get(),
+      ]);
+
+      const owned = new Map(wl.docs.map((d) => [d.id, normalize(d.id, d.data())]));
+      const blacklist = await loadBlacklistedIds(owned);
+      const now = unixNow();
+
+      const tickets = ticketSnap.docs
+        .map((d) => {
+          const x = d.data();
+          const guildid = String(x.guildid || '');
+          return { id: d.id, guildid, guild: guildLabel(guildid), status: x.status || 'unknown', createdat: toUnix(x.createdat), closedat: toUnix(x.closedat) };
+        })
+        .sort((a, b) => (b.createdat || 0) - (a.createdat || 0));
+      const shown = tickets.slice(0, 200);
+      const noteCounts = await Promise.all(shown.map((t) => db.collection('tickets').doc(t.id).collection('notes').count().get()));
+
+      const redemptions = keySnap.docs.flatMap((d) =>
+        (d.data().redeemedby || [])
+          .filter((r) => String(r.userid) === id)
+          .map((r) => ({ code: d.id, guildid: String(r.guildid), at: toUnix(r.at), duration: d.data().duration || 0 }))
+      );
+
+      res.json({
+        user: profileOf(profiles, id),
+        canDelete: ADMIN_IDS.has(req.discord.user.id),
+        panelAccess: ADMIN_IDS.has(id) || accessSnap.exists,
+        blacklisted: blSnap.exists ? { reason: blSnap.data().reason || '', addedat: toUnix(blSnap.data().addedat) } : null,
+        licenses: [...owned.entries()].map(([guildid, lic]) => ({
+          guildid,
+          name: guildLabel(guildid),
+          transfers: Number(lic.transfers) || 0,
+          ...licenseView(guildid, lic, blacklist, now),
+        })),
+        ticketTotal: tickets.length,
+        tickets: shown.map((t, i) => ({ ...t, notes: noteCounts[i].data().count })),
+        blocks: blockSnap.docs.map((d) => ({ guildid: String(d.data().guildid || ''), guild: guildLabel(String(d.data().guildid || '')), blockedat: toUnix(d.data().blockedat) })),
+        keys: redemptions,
+        purchases: purchaseSnap.docs.map((d) => ({ guildid: String(d.data().guildid || ''), days: d.data().days || 0, at: toUnix(d.data().at) })),
+        activity: auditSnap.docs
+          .map((d) => ({ id: d.id, action: d.data().action || '', detail: d.data().detail || '', at: toUnix(d.data().at) }))
+          .sort((a, b) => (b.at || 0) - (a.at || 0)),
+      });
+    } catch (err) {
+      console.error('[dashboard] customer lookup failed:', err.message);
+      res.status(500).json({ error: 'could not load that user' });
+    }
+  });
+
+  // removes logs/{ticketId}.mdx from the transcript repo. a file that is already gone counts as removed.
+  async function deleteTranscript(ticketId) {
+    const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
+    if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) throw new Error('log storage is not configured');
+
+    const branch = process.env.GITHUB_BRANCH || 'main';
+    const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/logs/${ticketId}.mdx`;
+    const headers = {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${GITHUB_TOKEN}`,
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'modmail-dashboard',
+    };
+
+    // bots commit to the same repo while tickets close, so a conflict is worth retrying
+    for (let attempt = 1; ; attempt += 1) {
+      const info = await fetch(`${url}?ref=${encodeURIComponent(branch)}`, { headers });
+      if (info.status === 404) return;
+      if (!info.ok) throw new Error(`github ${info.status}`);
+      const { sha } = await info.json();
+
+      const removed = await fetch(url, {
+        method: 'DELETE',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: `docs: remove transcript for ticket #${ticketId}`, sha, branch }),
+      });
+      if (removed.ok || removed.status === 404) return;
+      if (attempt >= 3 || (removed.status !== 409 && removed.status !== 422)) throw new Error(`github ${removed.status}`);
+      await sleep(attempt * 1500);
+    }
+  }
+
+  // erases a user's closed tickets: the transcript, the notes and the ticket itself. this cannot be undone.
+  // open tickets are skipped because they still have a live channel. licenses, blocks, the blacklist and
+  // purchase records are kept: they are needed to run the service and to stop keys being reused.
+  const deletingUsers = new Set();
+  app.delete('/api/admin/users/:id/data', auth, adminOnly, primaryOnly, async (req, res) => {
+    const id = req.params.id;
+    if (!isSnowflake(id)) return res.status(400).json({ error: 'that is not a valid discord user id' });
+    if (req.body?.confirm !== id) return res.status(400).json({ error: 'type the user id to confirm' });
+    if (deletingUsers.has(id)) return res.status(409).json({ error: 'this data is already being deleted' });
+
+    try {
+      const snap = await db.collection('tickets').where('userid', '==', id).get();
+      const closed = snap.docs.filter((d) => d.data().status !== 'open');
+      const skippedOpen = snap.size - closed.length;
+      if (closed.length === 0) return res.json({ ok: true, jobId: null, total: 0, skippedOpen });
+
+      deletingUsers.add(id);
+      const job = newJob('delete', closed.length, req.discord.user.id);
+      res.json({ ok: true, jobId: job.id, total: job.total, skippedOpen });
+
+      (async () => {
+        for (const ticket of closed) {
+          try {
+            // the transcript goes first, so a github failure leaves the ticket listed and the delete can be run again
+            await deleteTranscript(ticket.id);
+            const notes = await ticket.ref.collection('notes').get();
+            await writeInChunks([...notes.docs.map((n) => (b) => b.delete(n.ref)), (b) => b.delete(ticket.ref)]);
+            record(job, ticket.id, true);
+          } catch (err) {
+            record(job, ticket.id, false, String(err.message).slice(0, 120));
+          }
+          await sleep(300);
+        }
+        job.finished = true;
+        deletingUsers.delete(id);
+        audit(req, 'user data deleted', `${id}: ${job.ok} ticket(s) removed, ${job.failed} failed, ${skippedOpen} open skipped`);
+      })();
+    } catch (err) {
+      deletingUsers.delete(id);
+      console.error('[dashboard] user delete failed:', err.message);
+      if (!res.headersSent) res.status(500).json({ error: 'could not delete that data' });
     }
   });
 
