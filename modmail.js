@@ -174,6 +174,25 @@ async function updatePublicStats(db, guildId) {
   }
 }
 
+// discord returns at most 100 messages per request, so walk back through the channel page by page.
+// cache: false keeps a long ticket from filling the message cache. returns messages oldest first.
+async function fetchallmessages(channel) {
+  const all = [];
+  let before;
+
+  while (true) {
+    const options = { limit: 100, cache: false };
+    if (before) options.before = before;
+    const page = await channel.messages.fetch(options);
+    if (page.size === 0) break;
+    all.push(...page.values());
+    before = page.last().id;
+    if (page.size < 100) break;
+  }
+
+  return all.reverse();
+}
+
 function createModmailInstance({ db, guildId, client: externalClient = null }) {
   const client = externalClient || new Client({
     intents: [
@@ -190,6 +209,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
   const activetickets = new Map();
   const scheduledCloses = new Map();
+  const transcriptfailures = new Set(); // channels whose last close stopped because the transcript was not saved
   let stopped = false;
 
   let settingsCache = null;
@@ -1128,25 +1148,11 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     }
   }
 
-  async function generatetranscript(channel, targetUser) {
-    let lastMessageId;
-    const fetchedMessages = [];
-
-    while (true) {
-      const options = { limit: 10000 };
-      if (lastMessageId) options.before = lastMessageId;
-      const messages = await channel.messages.fetch(options);
-      if (messages.size === 0) break;
-      fetchedMessages.push(...messages.values());
-      lastMessageId = messages.last().id;
-      if (messages.size < 100) break;
-    }
-
-    const sorted = fetchedMessages.reverse();
+  async function generatetranscript(channel, targetUser, messages) {
     const defaultAvatar = 'https://cdn.discordapp.com/embed/avatars/0.png';
     const messageHistory = [];
 
-    for (const msg of sorted) {
+    for (const msg of messages) {
       const isSystemCard = msg.embeds.some(
         (e) =>
           e.description?.includes('joined discord') ||
@@ -1209,9 +1215,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       });
     }
 
-      AndUploadMDX(channel.id, targetUser, messageHistory).catch((err) =>
-      console.error(`[${guildId}] [transcript] async upload error:`, err)
-    );
+    // awaited so the caller knows the transcript is safe before the channel is deleted
+    await generateAndUploadMDX(channel.id, targetUser, messageHistory);
     return channel.id;
   }
 
@@ -1261,50 +1266,78 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       mdxContent += `</DiscordMessage>\n\n`;
     }
 
+    // every server commits to the same repo, so tickets closing together can conflict: retry before giving up
     const filePath = `logs/${ticketId}.mdx`;
-    try {
-      let fileSha;
+    const maxAttempts = 3;
+    for (let attempt = 1; ; attempt++) {
       try {
-        const existing = await octokit.rest.repos.getContent({
+        let fileSha;
+        try {
+          const existing = await octokit.rest.repos.getContent({
+            owner: process.env.GITHUB_OWNER,
+            repo: process.env.GITHUB_REPO,
+            path: filePath,
+          });
+          fileSha = existing.data.sha;
+        } catch {}
+
+        await octokit.rest.repos.createOrUpdateFileContents({
           owner: process.env.GITHUB_OWNER,
           repo: process.env.GITHUB_REPO,
           path: filePath,
+          message: `docs: upload transcript for ticket #${ticketId}`,
+          content: Buffer.from(mdxContent).toString('base64'),
+          sha: fileSha,
         });
-        fileSha = existing.data.sha;
-      } catch {}
-
-      await octokit.rest.repos.createOrUpdateFileContents({
-        owner: process.env.GITHUB_OWNER,
-        repo: process.env.GITHUB_REPO,
-        path: filePath,
-        message: `docs: upload transcript for ticket #${ticketId}`,
-        content: Buffer.from(mdxContent).toString('base64'),
-        sha: fileSha,
-      });
-      console.log(`[${guildId}] [transcript] committed ${filePath}`);
-    } catch (error) {
-      console.error(`[${guildId}] [transcript] github upload failed:`, error.message);
+        console.log(`[${guildId}] [transcript] committed ${filePath}`);
+        return;
+      } catch (error) {
+        console.error(`[${guildId}] [transcript] github upload failed (attempt ${attempt}/${maxAttempts}):`, error.message);
+        if (attempt >= maxAttempts) throw error;
+        await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
+      }
     }
   }
 
   async function closeticket(channel, targetUser, settings, moderator) {
-    activetickets.delete(targetUser.id);
     cancelscheduledclose(channel);
+
+    let messages = [];
+    try {
+      messages = await fetchallmessages(channel);
+      await generatetranscript(channel, targetUser, messages);
+      transcriptfailures.delete(channel.id);
+    } catch (err) {
+      console.error(`[${guildId}] transcript error:`, err);
+      // deleting the channel would lose the messages for good, so the first failure keeps the ticket open.
+      // a second close goes through anyway, so a github outage can't trap tickets. 10003 = channel already gone.
+      if (err.code !== 10003 && !transcriptfailures.has(channel.id)) {
+        transcriptfailures.add(channel.id);
+        await channel
+          .send({
+            embeds: [
+              buildconfigembed(
+                'transcript not saved',
+                'the transcript could not be saved, so this ticket is **staying open**. close it again to retry. if that fails too, it will close without a transcript.',
+                settings.colors.alert
+              ),
+            ],
+          })
+          .catch(() => {});
+        return;
+      }
+      transcriptfailures.delete(channel.id);
+    }
+
+    activetickets.delete(targetUser.id);
     updatePublicStats(db, channel.guildId);
 
-    const fetched = await channel.messages.fetch({ limit: 50 }).catch(() => null);
     let firstMessageContent = 'no initial message found';
-    if (fetched) {
-      const userMsg = Array.from(fetched.values())
-        .reverse()
-        .find((m) => m.author.id === targetUser.id || (m.embeds.length > 0 && !m.author.bot));
-      if (userMsg) {
-        firstMessageContent = userMsg.content || userMsg.embeds[0]?.description || 'attachment/embed content';
-      }
+    const userMsg = messages.find((m) => m.author.id === targetUser.id || (m.embeds.length > 0 && !m.author.bot));
+    if (userMsg) {
+      firstMessageContent = userMsg.content || userMsg.embeds[0]?.description || 'attachment/embed content';
     }
     if (firstMessageContent.length > 60) firstMessageContent = firstMessageContent.substring(0, 57) + '...';
-
-    await generatetranscript(channel, targetUser).catch((err) => console.error(`[${guildId}] transcript error:`, err));
 
     let logMessageUrl = null;
     if (settings.modmaillogchannelid) {
