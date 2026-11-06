@@ -117,12 +117,27 @@ function startDashboardApi({ db, running, support = null, port }) {
   const instanceFor = (id) => (isSupport(id) ? support?.instance ?? null : running.get(id)?.instance ?? null);
   const clientFor = (id) => instanceFor(id)?.client ?? null;
 
+  // sets the bot's discord status and custom text right now (discord.js ActivityType.Custom is 4)
+  function applyPresence(id, s) {
+    const client = clientFor(id);
+    if (!client?.user || client.ws?.status !== 0) return false;
+    try {
+      client.user.setPresence({
+        status: ['online', 'idle', 'dnd'].includes(s.status) ? s.status : 'dnd',
+        activities: [{ name: 'custom', type: 4, state: s.presence || 'dm for help' }],
+      });
+      return true;
+    } catch (err) {
+      console.warn(`[dashboard] could not set presence for ${id}: ${err.message}`);
+      return false;
+    }
+  }
+
   const listenPort = port || Number(process.env.DASHBOARD_PORT) || 3001;
- const origins = (process.env.DASHBOARD_ORIGIN || 'https://modmail.online,http://localhost:5173')
-  .split(',')
-  .map((s) => s.trim().replace(/\/+$/, ''))
-  .filter(Boolean);
-  console.log('[dashboard] allowed origins:', origins);
+  const origins = (process.env.DASHBOARD_ORIGIN || 'http://localhost:5173')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   const app = express();
   app.use(cors({ origin: origins }));
@@ -428,6 +443,10 @@ function startDashboardApi({ db, running, support = null, port }) {
           const old = typeof before.colors?.[k] === 'number' ? before.colors[k] : DEFAULTS.colors[k];
           if (old !== n) changes.push({ field: `colors.${k}`, from: colorToHex(old), to: colorToHex(n) });
         }
+      }
+      if (patch.status !== undefined || patch.presence !== undefined) {
+        const merged = { ...before, ...patch };
+        applyPresence(req.license.id, { status: merged.status ?? DEFAULTS.status, presence: merged.presence ?? DEFAULTS.presence });
       }
       if (changes.length) logAction(req.license.id, req, 'settings', `${changes.length} setting${changes.length === 1 ? '' : 's'} changed`, changes);
       res.json({ ok: true, saved: patch });
@@ -1054,6 +1073,8 @@ function startDashboardApi({ db, running, support = null, port }) {
         if (support.instance) await support.instance.stop().catch(() => {});
         support.instance = createModmailInstance({ db, guildId: id, client: support.client });
         await support.instance.start();
+        const saved = (await db.collection('settings').doc(id).get()).data() || {};
+        if (saved.presenceset) applyPresence(id, { status: saved.status ?? DEFAULTS.status, presence: saved.presence ?? DEFAULTS.presence });
         recordEvent(id, 'restart', byId);
         return { ok: true };
       } catch (err) {
@@ -1078,6 +1099,8 @@ function startDashboardApi({ db, running, support = null, port }) {
     running.set(id, { instance, tokenenc: lic.tokenenc });
     try {
       await instance.start(token);
+      const saved = (await db.collection('settings').doc(id).get()).data() || {};
+      applyPresence(id, { status: saved.status ?? DEFAULTS.status, presence: saved.presence ?? DEFAULTS.presence });
       await db.collection('whitelist').doc(id).set({ status: 'active', lasterror: null, updatedat: new Date() }, { merge: true });
       console.log(`[dashboard] restarted modmail for guild ${id}`);
       recordEvent(id, 'restart', byId);
