@@ -67,6 +67,9 @@ const SETTINGS_FIELDS = {
 };
 const COLOR_KEYS = ['mod', 'user', 'alert'];
 
+// what can be given out on the permissions page. bot is restart and kick.
+const PERMISSIONS = ['settings', 'messages', 'titles', 'notes', 'blocklist', 'logs', 'status', 'bot', 'permissions'];
+
 const colorToHex = (n) => `#${(Number(n) >>> 0).toString(16).padStart(6, '0').slice(-6)}`;
 const hexToColor = (h) => parseInt(String(h).replace('#', ''), 16);
 const isHex = (v) => typeof v === 'string' && /^#?[0-9a-f]{6}$/i.test(v.trim());
@@ -293,7 +296,69 @@ function startDashboardApi({ db, running, support = null, port }) {
       if ((guild && canManage(guild)) || (await isPanelAdmin(user.id))) licenses.set(SUPPORT_ID, supportLicense());
     }
 
-    return { licenses, guildById };
+    // servers this person has no discord permissions on, but may have been given access to.
+    // only servers with a running bot can look up a member's roles.
+    const shared = guilds.filter((g) => !licenses.has(g.id) && (running.has(g.id) || isSupport(g.id))).map((g) => g.id);
+    const perms = new Map();
+    await Promise.all(
+      [...licenses.entries()].map(async ([id, lic]) => perms.set(id, await permsFor(id, lic, session)))
+    );
+    if (shared.length > 0) {
+      const snaps = await db.getAll(...shared.map((id) => db.collection('whitelist').doc(id)));
+      await Promise.all(
+        snaps.map(async (s) => {
+          if (!s.exists && !isSupport(s.id)) return;
+          const lic = s.exists ? normalize(s.id, s.data()) : supportLicense();
+          const given = await permsFor(s.id, lic, session);
+          if (given.size === 0) return;
+          licenses.set(s.id, lic);
+          perms.set(s.id, given);
+        })
+      );
+    }
+
+    return { licenses, guildById, perms };
+  }
+
+  // serverperms/{guildId}: { users: { id: [permission] }, roles: { id: [permission] } }
+  const grantsCache = new Map(); // guildId -> { at, value }
+
+  async function loadGrants(id, fresh = false) {
+    const hit = grantsCache.get(id);
+    if (!fresh && hit && Date.now() - hit.at < 30 * 1000) return hit.value;
+    const data = (await db.collection('serverperms').doc(id).get()).data() || {};
+    const value = { users: data.users || {}, roles: data.roles || {} };
+    if (grantsCache.size > 2000) grantsCache.clear();
+    grantsCache.set(id, { at: Date.now(), value });
+    return value;
+  }
+
+  // everything this person may do on one server's dashboard. an empty set means no access at all.
+  async function permsFor(id, lic, { user, guilds }) {
+    const guild = guilds.find((g) => g.id === id);
+    if (lic?.ownerid === user.id || guild?.owner === true) return new Set(PERMISSIONS);
+    if (isSupport(id) && (await isPanelAdmin(user.id))) return new Set(PERMISSIONS);
+
+    // anyone given access has to still be in the server
+    if (!guild) return new Set();
+    const perms = new Set(canManage(guild) ? PERMISSIONS.filter((p) => p !== 'permissions') : []);
+
+    const { users, roles } = await loadGrants(id);
+    (users[user.id] || []).forEach((p) => perms.add(p));
+
+    const roleIds = Object.keys(roles);
+    if (roleIds.length > 0) {
+      const member = await clientFor(id)?.guilds?.cache?.get(id)?.members?.fetch(user.id).catch(() => null);
+      roleIds.filter((r) => member?.roles?.cache?.has(r)).forEach((r) => roles[r].forEach((p) => perms.add(p)));
+    }
+    return perms;
+  }
+
+  function needs(...names) {
+    return (req, res, next) => {
+      if (names.some((p) => req.perms.has(p))) return next();
+      res.status(403).json({ error: 'you do not have permission to do that' });
+    };
   }
 
   /* ---------------- routes ---------------- */
@@ -303,7 +368,7 @@ function startDashboardApi({ db, running, support = null, port }) {
   app.get('/api/me', auth, async (req, res) => {
     try {
       const { user } = req.discord;
-      const { licenses, guildById } = await accessibleLicenses(req.discord);
+      const { licenses, guildById, perms } = await accessibleLicenses(req.discord);
       const blacklist = await loadBlacklistedIds(licenses);
       const now = unixNow();
 
@@ -331,7 +396,8 @@ function startDashboardApi({ db, running, support = null, port }) {
             id,
             name: guild?.name || `server ${id.slice(0, 6)}`,
             icon: guild?.icon ? `https://cdn.discordapp.com/icons/${id}/${guild.icon}.png?size=128` : null,
-            role: isSupport(id) ? 'main' : lic.ownerid === user.id ? 'owner' : 'manager',
+            role: isSupport(id) ? 'main' : lic.ownerid === user.id ? 'owner' : guild && canManage(guild) ? 'manager' : 'granted',
+            perms: [...perms.get(id)],
             openTickets,
             ...view,
           };
@@ -368,12 +434,8 @@ function startDashboardApi({ db, running, support = null, port }) {
       if (!snap.exists && !isSupport(id)) return res.status(404).json({ error: 'that server is not whitelisted' });
 
       const lic = snap.exists ? normalize(id, snap.data()) : supportLicense();
-      const guild = req.discord.guilds.find((g) => g.id === id);
-      const allowed =
-        (lic.ownerid && lic.ownerid === req.discord.user.id) ||
-        (guild && canManage(guild)) ||
-        (isSupport(id) && (await isPanelAdmin(req.discord.user.id)));
-      if (!allowed) return res.status(403).json({ error: 'you do not manage this server' });
+      req.perms = await permsFor(id, lic, req.discord);
+      if (req.perms.size === 0) return res.status(403).json({ error: 'you do not manage this server' });
 
       const blacklist = await loadBlacklistedIds(new Map([[id, lic]]));
       req.license = { id, lic, view: licenseView(id, lic, blacklist, unixNow()) };
@@ -396,7 +458,7 @@ function startDashboardApi({ db, running, support = null, port }) {
 
   const sameIds = (a, b) => [...(a || [])].sort().join() === [...(b || [])].sort().join();
 
-  app.get('/api/servers/:id/settings', auth, serverAccess, async (req, res) => {
+  app.get('/api/servers/:id/settings', auth, serverAccess, needs('settings'), async (req, res) => {
     try {
       const snap = await db.collection('settings').doc(req.license.id).get();
       const data = snap.exists ? snap.data() : {};
@@ -420,7 +482,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
-  app.put('/api/servers/:id/settings', auth, serverAccess, async (req, res) => {
+  app.put('/api/servers/:id/settings', auth, serverAccess, needs('settings'), async (req, res) => {
     const { status } = req.license.view;
     if (status === 'expired' || status === 'blacklisted') {
       return res.status(403).json({ error: `settings are locked while the license is ${status}` });
@@ -736,7 +798,7 @@ function startDashboardApi({ db, running, support = null, port }) {
   // which checks the user manages the ticket's server and then reads the file with GITHUB_TOKEN.
 
   // makes sure this user may see a ticket. licenseStatus is null when the server has no license doc.
-  async function ticketAccess(req, ticketId) {
+  async function ticketAccess(req, ticketId, allowed = ['logs']) {
     const ticketSnap = await db.collection('tickets').doc(ticketId).get();
     if (!ticketSnap.exists) return { status: 404, error: 'ticket not found' };
 
@@ -747,10 +809,10 @@ function startDashboardApi({ db, running, support = null, port }) {
     const lic = licSnap.exists ? normalize(guildId, licSnap.data()) : null;
 
     if (!isAdmin) {
-      const guild = req.discord.guilds.find((g) => g.id === guildId);
       const isLicenseOwner = lic?.ownerid === req.discord.user.id;
+      const perms = await permsFor(guildId, lic, req.discord);
       // a log moved here by a license transfer belongs to another server, so this server's staff may not read it
-      const isStaff = !ticket.transferredfrom && guild && canManage(guild);
+      const isStaff = !ticket.transferredfrom && allowed.some((p) => perms.has(p));
       if (!isLicenseOwner && !isStaff) return { status: 403, error: 'you do not manage this server' };
     }
 
@@ -835,7 +897,7 @@ function startDashboardApi({ db, running, support = null, port }) {
   }
 
   // closed tickets of one server, grouped by user (newest activity first), tickets newest first
-  app.get('/api/servers/:id/logs', auth, serverAccess, async (req, res) => {
+  app.get('/api/servers/:id/logs', auth, serverAccess, needs('logs'), async (req, res) => {
     try {
       const snap = await db
         .collection('tickets')
@@ -914,7 +976,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     const ticketId = req.params.ticketId;
     if (!isSnowflake(ticketId)) return res.status(400).json({ error: 'invalid ticket id' });
     try {
-      const access = await ticketAccess(req, ticketId);
+      const access = await ticketAccess(req, ticketId, ['logs', 'notes']);
       if (access.status !== 200) return res.status(access.status).json({ error: access.error });
 
       const snap = await db.collection('tickets').doc(ticketId).collection('notes').orderBy('at', 'asc').get();
@@ -934,7 +996,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     if (text.length > NOTE_MAX_LENGTH) return res.status(400).json({ error: `notes can be up to ${NOTE_MAX_LENGTH} characters` });
 
     try {
-      const access = await ticketAccess(req, ticketId);
+      const access = await ticketAccess(req, ticketId, ['notes']);
       if (access.status !== 200) return res.status(access.status).json({ error: access.error });
       if (access.licenseStatus === 'expired' || access.licenseStatus === 'blacklisted') {
         return res.status(403).json({ error: `locked while the license is ${access.licenseStatus}` });
@@ -958,7 +1020,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       return null;
     }
 
-    const access = await ticketAccess(req, ticketId);
+    const access = await ticketAccess(req, ticketId, ['notes']);
     if (access.status !== 200) {
       res.status(access.status).json({ error: access.error });
       return null;
@@ -1018,7 +1080,7 @@ function startDashboardApi({ db, running, support = null, port }) {
   });
 
   // open tickets of one server for the notes page, newest first
-  app.get('/api/servers/:id/open-tickets', auth, serverAccess, async (req, res) => {
+  app.get('/api/servers/:id/open-tickets', auth, serverAccess, needs('notes'), async (req, res) => {
     try {
       const snap = await db
         .collection('tickets')
@@ -1062,7 +1124,7 @@ function startDashboardApi({ db, running, support = null, port }) {
   }
 
   // saved messages (the same docs ?message creates: messages/{guildId}_{name})
-  app.get('/api/servers/:id/messages', auth, serverAccess, async (req, res) => {
+  app.get('/api/servers/:id/messages', auth, serverAccess, needs('messages'), async (req, res) => {
     const id = req.license.id;
     try {
       const [snap, settingsSnap] = await Promise.all([
@@ -1088,7 +1150,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
-  app.put('/api/servers/:id/messages/:name', auth, serverAccess, writable, async (req, res) => {
+  app.put('/api/servers/:id/messages/:name', auth, serverAccess, needs('messages'), writable, async (req, res) => {
     const id = req.license.id;
     const name = String(req.params.name || '').toLowerCase();
     if (!NAME_OK.test(name)) return res.status(400).json({ error: 'name must be 1-64 characters with no spaces or slashes' });
@@ -1120,7 +1182,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
-  app.delete('/api/servers/:id/messages/:name', auth, serverAccess, writable, async (req, res) => {
+  app.delete('/api/servers/:id/messages/:name', auth, serverAccess, needs('messages'), writable, async (req, res) => {
     const name = String(req.params.name || '').toLowerCase();
     if (!NAME_OK.test(name)) return res.status(400).json({ error: 'invalid name' });
     try {
@@ -1137,7 +1199,7 @@ function startDashboardApi({ db, running, support = null, port }) {
 
   // titles (the same docs ?title creates: titles/{guildId}_{name}).
   // typing a title as the first word in a ticket runs its target, with no prefix needed.
-  app.get('/api/servers/:id/titles', auth, serverAccess, async (req, res) => {
+  app.get('/api/servers/:id/titles', auth, serverAccess, needs('titles'), async (req, res) => {
     const id = req.license.id;
     try {
       const [snap, msgSnap, settingsSnap] = await Promise.all([
@@ -1165,7 +1227,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
-  app.put('/api/servers/:id/titles/:name', auth, serverAccess, writable, async (req, res) => {
+  app.put('/api/servers/:id/titles/:name', auth, serverAccess, needs('titles'), writable, async (req, res) => {
     const id = req.license.id;
     const name = String(req.params.name || '').toLowerCase();
     if (!NAME_OK.test(name)) return res.status(400).json({ error: 'name must be 1-64 characters with no spaces or slashes' });
@@ -1201,7 +1263,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
-  app.delete('/api/servers/:id/titles/:name', auth, serverAccess, writable, async (req, res) => {
+  app.delete('/api/servers/:id/titles/:name', auth, serverAccess, needs('titles'), writable, async (req, res) => {
     const name = String(req.params.name || '').toLowerCase();
     if (!NAME_OK.test(name)) return res.status(400).json({ error: 'invalid name' });
     try {
@@ -1227,7 +1289,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     };
   };
 
-  app.get('/api/servers/:id/blocklist', auth, serverAccess, async (req, res) => {
+  app.get('/api/servers/:id/blocklist', auth, serverAccess, needs('blocklist'), async (req, res) => {
     const id = req.license.id;
     try {
       const snap = await db.collection('blocks').where('guildid', '==', id).get();
@@ -1254,7 +1316,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
-  app.post('/api/servers/:id/blocklist', auth, serverAccess, writable, async (req, res) => {
+  app.post('/api/servers/:id/blocklist', auth, serverAccess, needs('blocklist'), writable, async (req, res) => {
     const id = req.license.id;
     const userId = String(req.body?.userId ?? '').trim();
     if (!isSnowflake(userId)) return res.status(400).json({ error: 'that is not a valid discord user id' });
@@ -1275,7 +1337,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
-  app.delete('/api/servers/:id/blocklist/:userId', auth, serverAccess, writable, async (req, res) => {
+  app.delete('/api/servers/:id/blocklist/:userId', auth, serverAccess, needs('blocklist'), writable, async (req, res) => {
     const userId = req.params.userId;
     if (!isSnowflake(userId)) return res.status(400).json({ error: 'invalid user id' });
     try {
@@ -1287,6 +1349,72 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] unblock failed:', err.message);
       res.status(500).json({ error: 'could not unblock that user' });
+    }
+  });
+
+  /* ---------------- permissions page ---------------- */
+
+  app.get('/api/servers/:id/permissions', auth, serverAccess, needs('permissions'), async (req, res) => {
+    const id = req.license.id;
+    try {
+      const { users, roles } = await loadGrants(id, true);
+      const guild = clientFor(id)?.guilds?.cache?.get(id);
+      const userIds = Object.keys(users);
+      const profiles = await resolveUsers(userIds.filter(isSnowflake));
+      res.json({
+        permissions: PERMISSIONS,
+        mine: [...req.perms],
+        users: userIds.map((userId) => ({ user: profileOf(profiles, userId), perms: users[userId] })),
+        roles: Object.entries(roles).map(([roleId, perms]) => ({ id: roleId, name: guild?.roles?.cache?.get(roleId)?.name ?? 'unknown role', perms })),
+        serverRoles: [...(guild?.roles?.cache?.values() ?? [])]
+          .filter((r) => r.id !== id && !r.managed)
+          .sort((a, b) => b.position - a.position)
+          .map((r) => ({ id: r.id, name: r.name })),
+      });
+    } catch (err) {
+      console.error('[dashboard] permissions read failed:', err.message);
+      res.status(500).json({ error: 'could not load permissions' });
+    }
+  });
+
+  // sets one user's or role's permissions. an empty list removes them.
+  app.put('/api/servers/:id/permissions/:type/:subject', auth, serverAccess, needs('permissions'), writable, async (req, res) => {
+    const id = req.license.id;
+    const { type, subject } = req.params;
+    const bad = (msg) => res.status(400).json({ error: msg });
+    if (type !== 'users' && type !== 'roles') return bad('invalid type');
+    if (!isSnowflake(subject)) return bad(type === 'users' ? 'that is not a valid user id' : 'invalid role');
+    if (subject === id) return bad('that role is everyone in the server');
+    if (!Array.isArray(req.body?.perms) || !req.body.perms.every((p) => PERMISSIONS.includes(p))) return bad('invalid permissions');
+    const perms = [...new Set(req.body.perms)];
+
+    const guild = clientFor(id)?.guilds?.cache?.get(id);
+    if (type === 'roles' && perms.length > 0 && guild && !guild.roles.cache.has(subject)) return bad('that role does not exist');
+
+    try {
+      const ref = db.collection('serverperms').doc(id);
+      const before = await db.runTransaction(async (tx) => {
+        const data = (await tx.get(ref)).data() || {};
+        const next = { users: { ...data.users }, roles: { ...data.roles } };
+        const current = next[type][subject] || [];
+
+        // nobody can give, or take away, a permission they do not hold themselves
+        const changed = [...perms.filter((p) => !current.includes(p)), ...current.filter((p) => !perms.includes(p))];
+        if (changed.some((p) => !req.perms.has(p))) throw httpError(403, 'you can only change permissions you have');
+        if (current.length === 0 && Object.keys(next[type]).length >= 100) throw httpError(400, 'that is the limit (100)');
+
+        if (perms.length > 0) next[type][subject] = perms;
+        else delete next[type][subject];
+        tx.set(ref, { ...next, updatedat: new Date() });
+        return current;
+      });
+      grantsCache.delete(id);
+      logAction(id, req, 'permissions changed', `${type === 'users' ? 'user' : 'role'} ${subject}`, [{ field: 'permissions', from: before.join(', '), to: perms.join(', ') }]);
+      res.json({ ok: true });
+    } catch (err) {
+      if (err.status) return res.status(err.status).json({ error: err.message });
+      console.error('[dashboard] permissions save failed:', err.message);
+      res.status(500).json({ error: 'could not save permissions' });
     }
   });
 
@@ -1348,7 +1476,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   }
 
-  app.post('/api/servers/:id/restart', auth, serverAccess, writable, async (req, res) => {
+  app.post('/api/servers/:id/restart', auth, serverAccess, needs('bot'), writable, async (req, res) => {
     const id = req.license.id;
     if (restarting.has(id)) return res.status(409).json({ error: 'this bot is already restarting' });
 
@@ -1372,7 +1500,7 @@ function startDashboardApi({ db, running, support = null, port }) {
 
   // makes a customer's bot leave its server. the license and the bot process are left alone,
   // so inviting the bot back is all it takes to undo this.
-  app.post('/api/servers/:id/kick', auth, serverAccess, writable, async (req, res) => {
+  app.post('/api/servers/:id/kick', auth, serverAccess, needs('bot'), writable, async (req, res) => {
     const id = req.license.id;
     // the main server runs on the control bot, which every license depends on
     if (isSupport(id)) return res.status(400).json({ error: 'the main server bot cannot be kicked' });
@@ -1516,10 +1644,10 @@ function startDashboardApi({ db, running, support = null, port }) {
 
   app.get('/api/status', auth, async (req, res) => {
     try {
-      const [services, { licenses, guildById }] = await Promise.all([checkServices(), accessibleLicenses(req.discord)]);
+      const [services, { licenses, guildById, perms }] = await Promise.all([checkServices(), accessibleLicenses(req.discord)]);
       const blacklist = await loadBlacklistedIds(licenses);
       const now = unixNow();
-      const entries = [...licenses.entries()];
+      const entries = [...licenses.entries()].filter(([id]) => perms.get(id).has('status'));
 
       const eventSnaps = await Promise.all(
         entries.map(([id]) => db.collection('statusevents').where('guildid', '==', id).get().catch(() => null))
@@ -1558,6 +1686,7 @@ function startDashboardApi({ db, running, support = null, port }) {
           icon: guild?.icon ? `https://cdn.discordapp.com/icons/${id}/${guild.icon}.png?size=128` : null,
           license: view.status,
           main: isSupport(id),
+          canRestart: perms.get(id).has('bot'),
           state,
           connected,
           ping,
@@ -2024,7 +2153,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   }
 
-  app.get('/api/servers/:id/actions', auth, serverAccess, async (req, res) => {
+  app.get('/api/servers/:id/actions', auth, serverAccess, needs('logs'), async (req, res) => {
     try {
       const snap = await db.collection('dashlog').doc(req.license.id).collection('entries').orderBy('at', 'desc').limit(200).get();
       const rows = snap.docs.map((d) => {
@@ -2203,6 +2332,9 @@ function startDashboardApi({ db, running, support = null, port }) {
         ops.push((b) => b.set(db.collection('settings').doc(to), kept, { merge: true }));
         moved.push(settingsRef);
       }
+
+      // who was given access belongs to the old server, so a transfer starts clean
+      moved.push(db.collection('serverperms').doc(from));
 
       // closed tickets follow so the license owner keeps their logs, but they stay hidden from the new server's staff
       const closed = await db.collection('tickets').where('guildid', '==', from).where('status', '==', 'closed').get();
