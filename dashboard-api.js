@@ -337,7 +337,8 @@ function startDashboardApi({ db, running, support = null, port }) {
   async function permsFor(id, lic, { user, guilds }) {
     const guild = guilds.find((g) => g.id === id);
     if (lic?.ownerid === user.id || guild?.owner === true) return new Set(PERMISSIONS);
-    if (isSupport(id) && (await isPanelAdmin(user.id))) return new Set(PERMISSIONS);
+    // the bot's owners get everything on any server they are in
+    if ((guild || isSupport(id)) && (await isPanelAdmin(user.id))) return new Set(PERMISSIONS);
 
     // anyone given access has to still be in the server
     if (!guild) return new Set();
@@ -453,7 +454,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     const guild = guilds.find((g) => g.id === id);
     if (lic.ownerid === user.id || guild?.owner === true) return true;
     if ((BigInt(guild?.permissions || '0') & ADMINISTRATOR) !== 0n) return true;
-    return isSupport(id) && isPanelAdmin(user.id);
+    return (Boolean(guild) || isSupport(id)) && isPanelAdmin(user.id);
   }
 
   const sameIds = (a, b) => [...(a || [])].sort().join() === [...(b || [])].sort().join();
