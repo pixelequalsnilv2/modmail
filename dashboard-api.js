@@ -842,12 +842,14 @@ function startDashboardApi({ db, running, support = null, port }) {
   /* ---------------- ticket notes (the same docs ?note creates) ---------------- */
   // tickets/{ticketId}/notes/{auto id}: { text, authorid, authorname, at }
 
+  const noteTime = (value) => (value instanceof Date ? Math.floor(value.getTime() / 1000) : toUnix(value));
   const noteView = (id, x) => ({
     id,
     text: x.text,
     authorid: x.authorid,
     authorname: x.authorname,
-    at: x.at instanceof Date ? Math.floor(x.at.getTime() / 1000) : toUnix(x.at),
+    at: noteTime(x.at),
+    editedat: noteTime(x.editedat),
   });
 
   // oldest first, same order as ?notes
@@ -888,6 +890,106 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] note save failed:', err.message);
       res.status(500).json({ error: 'could not save the note' });
+    }
+  });
+
+  // finds a note this user may change. when they may not, it sends the error itself and returns null.
+  async function changeableNote(req, res) {
+    const { ticketId, noteId } = req.params;
+    if (!isSnowflake(ticketId) || !/^[A-Za-z0-9]{1,40}$/.test(noteId)) {
+      res.status(400).json({ error: 'invalid note' });
+      return null;
+    }
+
+    const access = await ticketAccess(req, ticketId);
+    if (access.status !== 200) {
+      res.status(access.status).json({ error: access.error });
+      return null;
+    }
+    if (access.licenseStatus === 'expired' || access.licenseStatus === 'blacklisted') {
+      res.status(403).json({ error: `locked while the license is ${access.licenseStatus}` });
+      return null;
+    }
+
+    const ref = db.collection('tickets').doc(ticketId).collection('notes').doc(noteId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: 'that note does not exist' });
+      return null;
+    }
+    return { guildId: access.guildId, ticketId, ref, note: snap.data() };
+  }
+
+  app.put('/api/tickets/:ticketId/notes/:noteId', auth, async (req, res) => {
+    const text = String(req.body?.text ?? '').trim();
+    if (!text) return res.status(400).json({ error: 'note text is required' });
+    if (text.length > NOTE_MAX_LENGTH) return res.status(400).json({ error: `notes can be up to ${NOTE_MAX_LENGTH} characters` });
+
+    try {
+      const found = await changeableNote(req, res);
+      if (!found) return;
+      const { guildId, ticketId, ref, note } = found;
+      if (note.text === text) return res.json({ note: noteView(ref.id, note) });
+
+      const editedat = new Date();
+      await ref.update({ text, editedat, editedby: req.discord.user.id });
+      await logAction(guildId, req, 'ticket note edited', `ticket ${ticketId}`, [
+        { field: 'text', from: String(note.text || '').slice(0, 100), to: text.slice(0, 100) },
+      ]);
+      res.json({ note: noteView(ref.id, { ...note, text, editedat }) });
+    } catch (err) {
+      console.error('[dashboard] note edit failed:', err.message);
+      res.status(500).json({ error: 'could not save the note' });
+    }
+  });
+
+  app.delete('/api/tickets/:ticketId/notes/:noteId', auth, async (req, res) => {
+    try {
+      const found = await changeableNote(req, res);
+      if (!found) return;
+      const { guildId, ticketId, ref, note } = found;
+
+      await ref.delete();
+      await logAction(guildId, req, 'ticket note deleted', `ticket ${ticketId}`, [
+        { field: 'text', from: String(note.text || '').slice(0, 100), to: '' },
+      ]);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] note delete failed:', err.message);
+      res.status(500).json({ error: 'could not delete the note' });
+    }
+  });
+
+  // open tickets of one server for the notes page, newest first
+  app.get('/api/servers/:id/open-tickets', auth, serverAccess, async (req, res) => {
+    try {
+      const snap = await db
+        .collection('tickets')
+        .where('guildid', '==', req.license.id)
+        .where('status', '==', 'open')
+        .get();
+
+      const rows = snap.docs
+        .map((d) => ({ id: d.id, userid: String(d.data().userid || ''), createdat: toUnix(d.data().createdat) }))
+        .sort((a, b) => (b.createdat || 0) - (a.createdat || 0))
+        .slice(0, 200);
+
+      const [profiles, counts] = await Promise.all([
+        resolveUsers([...new Set(rows.map((r) => r.userid))].filter(isSnowflake)),
+        Promise.all(rows.map((r) => db.collection('tickets').doc(r.id).collection('notes').count().get())),
+      ]);
+
+      res.json({
+        tickets: rows.map((r, i) => ({
+          id: r.id,
+          createdat: r.createdat,
+          notes: counts[i].data().count,
+          user: profileOf(profiles, r.userid),
+        })),
+      });
+    } catch (err) {
+      console.error('[dashboard] open ticket list failed:', err.message);
+      res.status(500).json({ error: 'could not load open tickets' });
     }
   });
 

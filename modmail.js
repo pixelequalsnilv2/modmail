@@ -198,6 +198,16 @@ async function fetchallmessages(channel) {
 const NOTE_MAX_LENGTH = 1000;
 const NOTES_PAGE_LENGTH = 3500; // embed descriptions stop at 4096
 
+// ?note and ?notes commands and the bot's replies to them, which are kept out of transcripts.
+// relayed ticket messages are embeds with no title, so a message from the user can never match.
+function isnotemessage(msg, prefix, botId) {
+  if (msg.author.id === botId) {
+    return msg.embeds.some((e) => /^(note saved|note error|notes|ticket notes \(\d+\))$/.test(e.title || ''));
+  }
+  const text = msg.content || '';
+  return [prefix, ';'].some((p) => p && text.startsWith(p) && /^\s*notes?(\s|$)/i.test(text.slice(p.length)));
+}
+
 function createModmailInstance({ db, guildId, client: externalClient = null }) {
   const client = externalClient || new Client({
     intents: [
@@ -1221,11 +1231,13 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     }
   }
 
-  async function generatetranscript(channel, targetUser, messages) {
+  async function generatetranscript(channel, targetUser, messages, settings) {
     const defaultAvatar = 'https://cdn.discordapp.com/embed/avatars/0.png';
     const messageHistory = [];
 
     for (const msg of messages) {
+      if (isnotemessage(msg, settings.prefix, client.user.id)) continue;
+
       const isSystemCard = msg.embeds.some(
         (e) =>
           e.description?.includes('joined discord') ||
@@ -1384,7 +1396,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     let messages = [];
     try {
       messages = await fetchallmessages(channel);
-      await generatetranscript(channel, targetUser, messages);
+      await generatetranscript(channel, targetUser, messages, settings);
       transcriptfailures.delete(channel.id);
     } catch (err) {
       console.error(`[${guildId}] transcript error:`, err);
