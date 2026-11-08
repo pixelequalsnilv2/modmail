@@ -1144,6 +1144,7 @@ function startDashboardApi({ db, running, support = null, port }) {
   // turns a saved transcript into "who: text" lines. the newest lines are kept when a ticket is very long.
   function summaryLines(raw) {
     const source = String(raw).replace(/\r\n/g, '\n');
+    const ids = new Map(); // lowercase username -> user id
     const headers = [...source.matchAll(/<DiscordMessage\b([^\n]*)>[ \t]*\n?/gi)];
     const lines = headers.map((header, i) => {
       const end = headers[i + 1]?.index ?? source.length;
@@ -1152,10 +1153,24 @@ function startDashboardApi({ db, running, support = null, port }) {
         .replace(/<a?:\w+:\d+>/g, '')
         .trim();
       const who = decodeLog(header[1].match(/\bauthor="(.*?)"(?=\s+\w+=)/)?.[1] || 'user');
+      // a custom avatar's link holds its owner's id. default avatars do not, and bots are not worth naming.
+      const id = /\bbot=\{true\}/.test(header[1]) ? null : header[1].match(/\bavatar="([^"]*)"/)?.[1].match(/\/(?:users|avatars)\/(\d{17,20})\//)?.[1];
+      if (id && !ids.has(who.toLowerCase())) ids.set(who.toLowerCase(), id);
       const attachment = body.includes('<img ') ? ' [attachment]' : '';
       return text || attachment ? `${who}: ${text}${attachment}` : null;
     });
-    return lines.filter(Boolean).slice(-SUMMARY_MAX_LINES);
+    return { lines: lines.filter(Boolean).slice(-SUMMARY_MAX_LINES), ids };
+  }
+
+  // the ai marks usernames as [[name]] and the ids are added here, so a long number can never come back garbled
+  // and no user ids are sent to the ai provider
+  function addUserIds(summary, ids) {
+    return summary
+      .replace(/\[\[([^\]]+)\]\]/g, (_, name) => {
+        const key = name.trim().toLowerCase();
+        return ids.has(key) ? `${key} (${ids.get(key)})` : name.trim();
+      })
+      .replace(/\[\[|\]\]/g, '');
   }
 
   app.post('/api/tickets/:ticketId/summary', auth, async (req, res) => {
@@ -1168,18 +1183,24 @@ function startDashboardApi({ db, running, support = null, port }) {
         return res.status(403).json({ error: `locked while the license is ${access.licenseStatus}` });
       }
 
-      // a closed log never changes, so one summary is enough and later clicks cost nothing
+      // a closed log never changes, so one summary is enough and later clicks cost nothing. logsummary was the old format without ids.
       const ref = db.collection('tickets').doc(ticketId);
-      const saved = (await ref.get()).data()?.logsummary;
-      if (saved) return res.json({ summary: saved });
+      const ticket = (await ref.get()).data() || {};
+      if (ticket.logsummary2) return res.json({ summary: ticket.logsummary2 });
 
       const log = await readLogFor(req, ticketId);
       if (log.status !== 200) return res.status(log.status).json({ error: log.error });
-      const lines = summaryLines(log.content);
+      const { lines, ids } = summaryLines(log.content);
       if (lines.length === 0) return res.status(400).json({ error: 'there is nothing to summarize in this log' });
 
-      const summary = await ai.summarize(access.guildId, lines.join('\n'));
-      await ref.update({ logsummary: summary });
+      // the person who opened the ticket is known even when their avatar link has no id
+      if (ticket.userid) {
+        const opener = (await resolveUsers([String(ticket.userid)])).get(String(ticket.userid));
+        if (opener?.username) ids.set(opener.username.toLowerCase(), String(ticket.userid));
+      }
+
+      const summary = addUserIds(await ai.summarize(access.guildId, lines.join('\n')), ids);
+      await ref.update({ logsummary2: summary });
       res.json({ summary });
     } catch (err) {
       if (err instanceof ai.SummaryError) {
