@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const { FieldValue } = require('firebase-admin/firestore');
-const { buildStats, RANGES: STATS_RANGES } = require('./ticket-stats');
+const { buildStats, buildStaff, RANGES: STATS_RANGES, STAFF_RANGES } = require('./ticket-stats');
 const { createModmailInstance, NOTE_MAX_LENGTH } = require('./modmail');
 
 const DISCORD_API = 'https://discord.com/api/v10';
@@ -989,6 +989,69 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] server stats failed:', err.message);
       res.status(500).json({ error: 'could not load stats' });
+    }
+  });
+
+  // the staff page: everyone who has handled tickets, their roles, permissions and numbers
+  const staffCache = new Map(); // key -> { at, value }
+
+  app.get('/api/servers/:id/staff', auth, serverAccess, needs('stats'), async (req, res) => {
+    const days = Number(req.query.days ?? 30);
+    const tz = Number(req.query.tz ?? 0);
+    if (!STAFF_RANGES.includes(days)) return res.status(400).json({ error: 'days must be 7, 30, 90 or 0 for all time' });
+    if (!Number.isInteger(tz) || tz < -840 || tz > 840) return res.status(400).json({ error: 'tz must be minutes from utc' });
+
+    try {
+      const id = req.license.id;
+      const seesTransferred = req.license.lic.ownerid === req.discord.user.id || (await isPanelAdmin(req.discord.user.id));
+      const key = `${id}:${days}:${tz}:${seesTransferred}`;
+      const hit = staffCache.get(key);
+      if (hit && Date.now() - hit.at < 60 * 1000) return res.json(hit.value);
+
+      const snap = await db.collection('tickets').where('guildid', '==', id).get();
+      const tickets = snap.docs
+        .filter((d) => seesTransferred || !d.data().transferredfrom)
+        .map((d) => ({ id: d.id, data: d.data() }));
+      const result = buildStaff(tickets, { days, tz });
+      // the most recently active first, and never more than 150 people
+      result.staff.sort((a, b) => (b.lastactive ?? 0) - (a.lastactive ?? 0));
+      result.staff = result.staff.slice(0, 150);
+
+      const guild = clientFor(id)?.guilds?.cache?.get(id);
+      const { users, roles: roleGrants } = await loadGrants(id);
+      const [profiles, members] = await Promise.all([
+        resolveUsers(result.staff.map((m) => m.id)),
+        Promise.all(result.staff.map((m) => (guild ? guild.members.fetch(m.id).catch(() => null) : null))),
+      ]);
+
+      result.staff = result.staff.map((m, i) => {
+        const member = members[i];
+        const p = profiles.get(m.id);
+        const roles = member
+          ? [...member.roles.cache.values()]
+              .filter((r) => r.id !== id)
+              .sort((a, b) => b.position - a.position)
+              .map((r) => ({ id: r.id, name: r.name, color: r.color ? colorToHex(r.color) : null }))
+          : [];
+        const perms = new Set(users[m.id] || []);
+        roles.forEach((r) => (roleGrants[r.id] || []).forEach((x) => perms.add(x)));
+        return {
+          ...m,
+          username: p?.username ?? null,
+          displayName: p?.displayName ?? null,
+          avatarUrl: p?.avatarUrl ?? avatarUrl({ id: m.id }),
+          inServer: guild ? Boolean(member) : null,
+          roles,
+          perms: PERMISSIONS.filter((x) => perms.has(x)),
+        };
+      });
+
+      if (staffCache.size > 500) staffCache.clear();
+      staffCache.set(key, { at: Date.now(), value: result });
+      res.json(result);
+    } catch (err) {
+      console.error('[dashboard] staff list failed:', err.message);
+      res.status(500).json({ error: 'could not load staff' });
     }
   });
 

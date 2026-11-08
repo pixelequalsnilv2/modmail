@@ -163,4 +163,90 @@ function buildStats(raw, { days = 30, tz = 0, now = Math.floor(Date.now() / 1000
   };
 }
 
-module.exports = { buildStats, normalizeTicket, RANGES };
+// everyone who has replied to or closed a ticket, all time, with their numbers for the range.
+// days = 0 means all time. a ticket counts as handled if they replied to it (opened in the range)
+// or closed it (closed in the range).
+const STAFF_RANGES = [7, 30, 90, 0];
+
+function buildStaff(raw, { days = 30, tz = 0, now = Math.floor(Date.now() / 1000) } = {}) {
+  const tickets = raw.map(({ id, data }) => normalizeTicket(id, data));
+  const offset = tz * 60;
+  const to = Math.floor((now + offset) / DAY) * DAY - offset + DAY;
+  const from = days ? to - days * DAY : -Infinity;
+  const inRange = (at) => at !== null && at >= from && at < to;
+
+  const people = new Map();
+  const person = (id) => {
+    if (!people.has(id)) {
+      people.set(id, {
+        id, handled: new Set(), replies: 0, replied: 0, firstresponses: [], closed: 0, resolutions: [], ratings: [],
+        alltime: { handled: new Set(), replies: 0, closed: 0 }, firstseen: null, lastactive: null,
+      });
+    }
+    return people.get(id);
+  };
+  const seen = (m, at) => {
+    if (at === null) return;
+    m.firstseen = m.firstseen === null ? at : Math.min(m.firstseen, at);
+    m.lastactive = m.lastactive === null ? at : Math.max(m.lastactive, at);
+  };
+
+  for (const t of tickets) {
+    for (const [id, n] of Object.entries(t.replies)) {
+      const m = person(id);
+      m.alltime.replies += n;
+      m.alltime.handled.add(t.id);
+      seen(m, t.createdat);
+      if (inRange(t.createdat)) {
+        m.replies += n;
+        m.replied += 1;
+        m.handled.add(t.id);
+      }
+    }
+    const first = firstResponse(t);
+    if (t.firstresponderid && /^\d{17,20}$/.test(t.firstresponderid)) {
+      const m = person(t.firstresponderid);
+      seen(m, t.firstresponseat);
+      if (first !== null && inRange(t.createdat)) m.firstresponses.push(first);
+    }
+    if (t.closedby && /^\d{17,20}$/.test(t.closedby) && t.status === 'closed') {
+      const m = person(t.closedby);
+      m.alltime.closed += 1;
+      m.alltime.handled.add(t.id);
+      seen(m, t.closedat);
+      if (inRange(t.closedat)) {
+        m.closed += 1;
+        m.handled.add(t.id);
+        const r = resolution(t);
+        if (r !== null) m.resolutions.push(r);
+        if (t.rating !== null) m.ratings.push(t.rating);
+      }
+    }
+  }
+
+  return {
+    days,
+    from: Number.isFinite(from) ? from : null,
+    to,
+    staff: [...people.values()].map((m) => ({
+      id: m.id,
+      handled: m.handled.size,
+      replies: m.replies,
+      replied: m.replied,
+      firstresponses: m.firstresponses.length,
+      firstresponse: median(m.firstresponses),
+      closed: m.closed,
+      resolution: median(m.resolutions),
+      rating: {
+        average: round1(average(m.ratings)),
+        count: m.ratings.length,
+        distribution: [1, 2, 3, 4, 5].map((n) => m.ratings.filter((r) => r === n).length),
+      },
+      alltime: { handled: m.alltime.handled.size, replies: m.alltime.replies, closed: m.alltime.closed },
+      firstseen: m.firstseen,
+      lastactive: m.lastactive,
+    })),
+  };
+}
+
+module.exports = { buildStats, buildStaff, normalizeTicket, RANGES, STAFF_RANGES };
