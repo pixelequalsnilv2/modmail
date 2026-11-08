@@ -35,7 +35,7 @@ function config() {
     const apiKey = (process.env.GEMINI_API_KEY || process.env.AI_API_KEY || '').trim();
     if (!apiKey) return null;
     const baseUrl = (process.env.AI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai').trim().replace(/\/+$/, '');
-    return { provider: 'openai', model: (process.env.AI_MODEL || 'gemini-3.5-flash-lite').trim(), baseUrl, apiKey };
+    return { provider: 'openai', model: (process.env.AI_MODEL || 'gemini-3.5-flash-lite').trim(), baseUrl, apiKey, timeoutMs: 20000 };
   }
   if (provider === 'openai') {
     const baseUrl = (process.env.AI_BASE_URL || '').trim().replace(/\/+$/, '');
@@ -104,7 +104,7 @@ async function callOpenAICompatible(cfg, transcript) {
         { role: 'user', content: `<transcript>\n${transcript}\n</transcript>` },
       ],
     }),
-    signal: AbortSignal.timeout(60000),
+    signal: AbortSignal.timeout(cfg.timeoutMs || 60000),
   });
   const data = await res.json().catch(() => null);
   if (res.status === 429) throw new SummaryError('the ai provider is rate limiting, try again in a minute.');
