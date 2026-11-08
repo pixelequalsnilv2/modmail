@@ -1041,7 +1041,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
               : 'leave alerts **off**.'
             : choice === 'on'
               ? `auto-anonymous **on**. \`${p}r\` and saved messages are sent as **${settings.anonymousname || defaultsettings.anonymousname}**.`
-              : `auto-anonymous **off**. use \`${p}ar\` or \`${p}a <message>\` to send anonymously.`;
+              : `auto-anonymous **off**. use \`${p}ar\` or \`${p}as <message>\` to send anonymously.`;
         await usage('configuration updated', text);
         return true;
       }
@@ -1604,10 +1604,10 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       return true;
     }
 
-    // ?a <message_name> sends a saved message anonymously
-    if (command === 'a' || command === 'anon') {
+    // ?as <message_name> sends a saved message anonymously
+    if (command === 'as' || command === 'a' || command === 'anon') {
       const name = args[0]?.toLowerCase();
-      if (!name) return usage('anonymous error', `usage: \`${p}a <message_name>\``);
+      if (!name) return usage('anonymous error', `usage: \`${p}as <message_name>\``);
       const msgDoc = await db.collection('messages').doc(`${guildId}_${name}`).get();
       if (!msgDoc.exists) return usage('anonymous error', `message **${name}** does not exist.`);
       await message.delete().catch(() => null);

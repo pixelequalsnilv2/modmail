@@ -4,7 +4,7 @@
 // daily cap per server keeps one busy server from running up the bill.
 //
 // google gemini (free tier, key from https://aistudio.google.com/apikey):
-//   AI_PROVIDER=gemini   GEMINI_API_KEY=...   AI_MODEL=gemini-3.8-flash (default)
+//   AI_PROVIDER=gemini   GEMINI_API_KEY=...   AI_MODEL=gemini-3.5-flash-lite (default)
 // claude (paid, anthropic api key):
 //   AI_PROVIDER=anthropic   ANTHROPIC_API_KEY=sk-ant-...   AI_MODEL=claude-opus-5-5 (default)
 // any other openai-compatible api:
@@ -35,7 +35,7 @@ function config() {
     const apiKey = (process.env.GEMINI_API_KEY || process.env.AI_API_KEY || '').trim();
     if (!apiKey) return null;
     const baseUrl = (process.env.AI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai').trim().replace(/\/+$/, '');
-    return { provider: 'openai', model: (process.env.AI_MODEL || 'gemini-3.8-flash').trim(), baseUrl, apiKey };
+    return { provider: 'openai', model: (process.env.AI_MODEL || 'gemini-3.5-flash-lite').trim(), baseUrl, apiKey };
   }
   if (provider === 'openai') {
     const baseUrl = (process.env.AI_BASE_URL || '').trim().replace(/\/+$/, '');
