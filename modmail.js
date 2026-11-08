@@ -16,6 +16,7 @@ const {
 } = require('discord.js');
 const { Octokit } = require('@octokit/rest');
 const { FieldValue } = require('firebase-admin/firestore');
+const metrics = require('./metrics');
 
 // durations are stored in seconds; 0 means the check is off. [min, max] when turned on.
 // the dashboard api checks against the same table.
@@ -543,6 +544,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   // for the dashboard stats: the first staff reply and how many replies each staff member sent.
   // a failed write only loses a number, so it never stops the reply itself.
   async function recordstaffreply(channelId, staffId) {
+    metrics.addmessage();
     try {
       const ref = db.collection('tickets').doc(channelId);
       const patch = { [`staffreplies.${staffId}`]: FieldValue.increment(1), lastreplyat: new Date() };
@@ -562,6 +564,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   }
 
   async function recordusermessage(channelId) {
+    metrics.addmessage();
     await db
       .collection('tickets')
       .doc(channelId)

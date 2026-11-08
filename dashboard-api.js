@@ -13,6 +13,7 @@ const { FieldValue } = require('firebase-admin/firestore');
 const { buildStats, buildStaff, RANGES: STATS_RANGES, STAFF_RANGES } = require('./ticket-stats');
 const { createModmailInstance, NOTE_MAX_LENGTH, DURATION_LIMITS } = require('./modmail');
 const ai = require('./ai');
+const metrics = require('./metrics');
 
 const DISCORD_API = 'https://discord.com/api/v10';
 // the discord app the website logs in with. this id is public, it is part of the login link.
@@ -146,6 +147,8 @@ const unixNow = () => Math.floor(Date.now() / 1000);
 const isSnowflake = (v) => /^\d{17,20}$/.test(String(v));
 
 function startDashboardApi({ db, running, support = null, port }) {
+  metrics.start(db);
+
   // the main (support) server runs on the control bot and has no whitelist doc, so it is treated as a lifetime license
   const SUPPORT_ID = String(support?.guildId || process.env.SUPPORT_GUILD_ID || '').trim();
   const isSupport = (id) => Boolean(SUPPORT_ID) && id === SUPPORT_ID;
@@ -205,6 +208,11 @@ function startDashboardApi({ db, running, support = null, port }) {
     if (!ipLimited(clientIp(req))) return next();
     res.set('Retry-After', '60');
     res.status(429).json({ error: 'too many requests, wait a minute and try again' });
+  });
+
+  app.use((req, _res, next) => {
+    if (req.path.startsWith('/api/')) metrics.addrequest();
+    next();
   });
 
   app.use(express.json({ limit: '16kb' }));
@@ -395,6 +403,27 @@ function startDashboardApi({ db, running, support = null, port }) {
   /* ---------------- routes ---------------- */
 
   app.get('/api/health', (_req, res) => res.json({ ok: true }));
+
+  // the numbers on the login page, so no login is needed. the totals are read at most once a minute.
+  const PUBLIC_STATS_MS = 60 * 1000;
+  let publicTotals = null; // { at, messages, apiRequests }
+
+  app.get('/api/public/stats', async (_req, res) => {
+    try {
+      if (!publicTotals || Date.now() - publicTotals.at > PUBLIC_STATS_MS) {
+        const data = (await db.collection('stats').doc('public_metrics').get()).data() || {};
+        publicTotals = { at: Date.now(), messages: Number(data.messagesLogged) || 0, apiRequests: Number(data.apiRequests) || 0 };
+      }
+      res.json({
+        servers: running.size + (support?.instance ? 1 : 0),
+        messages: publicTotals.messages,
+        apiRequests: publicTotals.apiRequests,
+      });
+    } catch (err) {
+      console.error('[dashboard] public stats failed:', err.message);
+      res.status(500).json({ error: 'could not load stats' });
+    }
+  });
 
   app.get('/api/me', auth, async (req, res) => {
     try {

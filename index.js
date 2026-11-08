@@ -19,6 +19,7 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
 const { createModmailInstance, statusCommandJSON } = require('./modmail');
 const { startDashboardApi } = require('./dashboard-api');
+const metrics = require('./metrics');
 const { createOutageMonitor } = require('./outage-monitor');
 
 const serviceAccount = require('./serviceaccountkey.json');
@@ -600,6 +601,7 @@ async function shutdown() {
   stopTunnel();
   await Promise.all([...running.keys()].map((id) => stopTenant(id)));
   if (supportInstance) await supportInstance.stop();
+  await metrics.flush();
   await control.destroy();
   process.exit(0);
 }
