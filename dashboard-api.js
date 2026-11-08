@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const { FieldValue } = require('firebase-admin/firestore');
+const { buildStats, RANGES: STATS_RANGES } = require('./ticket-stats');
 const { createModmailInstance, NOTE_MAX_LENGTH } = require('./modmail');
 
 const DISCORD_API = 'https://discord.com/api/v10';
@@ -35,6 +36,8 @@ const DEFAULTS = {
   unsubscribemessage: 'you have **unsubscribed from** notifications for this ticket.',
   scheduledclosemessage: 'this thread is scheduled to close',
   closeschedulingmessage: 'scheduled close is cancelled',
+  ratings: 'off',
+  ratingmessage: 'how did we do? rate your ticket from 1 to 5.',
   confirmemoji: '\u2705',
   notsentemoji: '\u274c',
   modcategoryid: '',
@@ -57,6 +60,8 @@ const SETTINGS_FIELDS = {
   unsubscribemessage: { type: 'text', max: 2000, allowSpaces: true },
   scheduledclosemessage: { type: 'text', max: 2000, allowSpaces: true },
   closeschedulingmessage: { type: 'text', max: 2000, allowSpaces: true },
+  ratings: { type: 'enum', values: ['on', 'off'] },
+  ratingmessage: { type: 'text', max: 2000, allowSpaces: true },
   confirmemoji: { type: 'emoji', max: 64 },
   notsentemoji: { type: 'emoji', max: 64 },
   modcategoryid: { type: 'id' },
@@ -68,7 +73,7 @@ const SETTINGS_FIELDS = {
 const COLOR_KEYS = ['mod', 'user', 'alert'];
 
 // what can be given out on the permissions page. bot is restart and kick.
-const PERMISSIONS = ['settings', 'messages', 'titles', 'notes', 'blocklist', 'logs', 'status', 'bot', 'permissions'];
+const PERMISSIONS = ['stats', 'settings', 'messages', 'titles', 'notes', 'blocklist', 'logs', 'status', 'bot', 'permissions'];
 
 const colorToHex = (n) => `#${(Number(n) >>> 0).toString(16).padStart(6, '0').slice(-6)}`;
 const hexToColor = (h) => parseInt(String(h).replace('#', ''), 16);
@@ -947,6 +952,43 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] log list failed:', err.message);
       res.status(500).json({ error: 'could not load ticket logs' });
+    }
+  });
+
+  // the overview page: ticket volume, response and close times, ratings and staff activity
+  const statsCache = new Map(); // key -> { at, value }
+
+  app.get('/api/servers/:id/stats', auth, serverAccess, needs('stats'), async (req, res) => {
+    const days = Number(req.query.days ?? 30);
+    const tz = Number(req.query.tz ?? 0);
+    if (!STATS_RANGES.includes(days)) return res.status(400).json({ error: `days must be one of ${STATS_RANGES.join(', ')}` });
+    if (!Number.isInteger(tz) || tz < -840 || tz > 840) return res.status(400).json({ error: 'tz must be minutes from utc' });
+
+    try {
+      const id = req.license.id;
+      const seesTransferred = req.license.lic.ownerid === req.discord.user.id || (await isPanelAdmin(req.discord.user.id));
+      const key = `${id}:${days}:${tz}:${seesTransferred}`;
+      const hit = statsCache.get(key);
+      if (hit && Date.now() - hit.at < 60 * 1000) return res.json(hit.value);
+
+      const snap = await db.collection('tickets').where('guildid', '==', id).get();
+      const tickets = snap.docs
+        .filter((d) => seesTransferred || !d.data().transferredfrom)
+        .map((d) => ({ id: d.id, data: d.data() }));
+      const stats = buildStats(tickets, { days, tz });
+
+      const profiles = await resolveUsers(stats.staff.map((m) => m.id));
+      stats.staff = stats.staff.map((m) => {
+        const p = profiles.get(m.id);
+        return { ...m, username: p?.username ?? null, displayName: p?.displayName ?? null, avatarUrl: p?.avatarUrl ?? avatarUrl({ id: m.id }) };
+      });
+
+      if (statsCache.size > 500) statsCache.clear();
+      statsCache.set(key, { at: Date.now(), value: stats });
+      res.json(stats);
+    } catch (err) {
+      console.error('[dashboard] server stats failed:', err.message);
+      res.status(500).json({ error: 'could not load stats' });
     }
   });
 

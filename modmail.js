@@ -15,6 +15,7 @@ const {
   SlashCommandBuilder,
 } = require('discord.js');
 const { Octokit } = require('@octokit/rest');
+const { FieldValue } = require('firebase-admin/firestore');
 
 const octokit = process.env.GITHUB_TOKEN ? new Octokit({ auth: process.env.GITHUB_TOKEN }) : null;
 
@@ -28,6 +29,8 @@ const defaultsettings = {
   status: 'dnd',
   openmessage: 'your ticket has been created. a staff member will respond shortly.',
   closemessage: 'your ticket has been closed. if you need further assistance, feel free to send another message.',
+  ratings: 'off',
+  ratingmessage: 'how did we do? rate your ticket from 1 to 5.',
   blockmessage: 'you are currently blocked from using modmail.',
   subscribemessage: 'you have **subscribed to** notifications for this ticket.',
   unsubscribemessage: 'you have **unsubscribed from** notifications for this ticket.',
@@ -226,6 +229,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   const scheduledCloses = new Map();
   const transcriptfailures = new Set(); // channels whose last close stopped because the transcript was not saved
   const ticketlocks = new Map(); // userId -> the ticket lookup or creation in progress
+  const answered = new Set(); // tickets that already have their first staff reply saved
+  const closing = new Set(); // tickets in their last 5 seconds, so a second close does not run again
   let stopped = false;
 
   let settingsCache = null;
@@ -403,6 +408,72 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     });
   }
 
+  // for the dashboard stats: the first staff reply and how many replies each staff member sent.
+  // a failed write only loses a number, so it never stops the reply itself.
+  async function recordstaffreply(channelId, staffId) {
+    try {
+      const ref = db.collection('tickets').doc(channelId);
+      const patch = { [`staffreplies.${staffId}`]: FieldValue.increment(1), lastreplyat: new Date() };
+      if (!answered.has(channelId)) {
+        const doc = await ref.get();
+        if (!doc.exists) return;
+        if (!doc.data().firstresponseat) {
+          patch.firstresponseat = new Date();
+          patch.firstresponderid = staffId;
+        }
+        answered.add(channelId);
+      }
+      await ref.update(patch);
+    } catch (err) {
+      console.error(`[${guildId}] could not save reply stats:`, err.message);
+    }
+  }
+
+  async function recordusermessage(channelId) {
+    await db
+      .collection('tickets')
+      .doc(channelId)
+      .update({ usermessages: FieldValue.increment(1), lastusermessageat: new Date() })
+      .catch((err) => console.error(`[${guildId}] could not save message stats:`, err.message));
+  }
+
+  // sent after a ticket closes. the buttons carry the ticket id, so a rating can only land on that ticket.
+  async function askforrating(ticketId, targetUser, settings) {
+    if (settings.ratings !== 'on') return;
+    const row = new ActionRowBuilder().addComponents(
+      [1, 2, 3, 4, 5].map((n) =>
+        new ButtonBuilder().setCustomId(`rate:${ticketId}:${n}`).setLabel(`${n} ★`).setStyle(ButtonStyle.Secondary)
+      )
+    );
+    const embed = buildstandardembed(client.user, settings.ratingmessage || defaultsettings.ratingmessage, settings.colors.alert);
+    await targetUser.send({ embeds: [embed], components: [row] }).catch(() => null);
+  }
+
+  async function onrating(interaction) {
+    const settings = await getsettings();
+    const [, ticketId, raw] = interaction.customId.split(':');
+    const score = Number(raw);
+    const finish = (text) =>
+      interaction.update({ embeds: [buildstandardembed(client.user, text, settings.colors.alert)], components: [] });
+
+    if (!/^\d{17,20}$/.test(ticketId || '') || !Number.isInteger(score) || score < 1 || score > 5) {
+      return interaction.reply({ content: 'that rating is not valid.', flags: MessageFlags.Ephemeral });
+    }
+    const ref = db.collection('tickets').doc(ticketId);
+    const doc = await ref.get();
+    const ticket = doc.exists ? doc.data() : null;
+    if (!ticket || ticket.guildid !== guildId || ticket.userid !== interaction.user.id || ticket.status !== 'closed') {
+      return interaction.reply({ content: 'this rating is no longer available.', flags: MessageFlags.Ephemeral });
+    }
+    if (ticket.rating) return finish(`you already rated this ticket **${ticket.rating}/5**. thank you!`);
+
+    const closedAt = ticket.closedat?.toDate?.() ?? (ticket.closedat ? new Date(ticket.closedat) : null);
+    if (closedAt && Date.now() - closedAt.getTime() > 7 * 86400 * 1000) return finish('this rating has expired.');
+
+    await ref.update({ rating: score, ratedat: new Date() });
+    return finish(`thank you! you rated this ticket **${score}/5**.`);
+  }
+
   async function sendreplytouser(targetuser, moderator, text, attachmentUrl, colorHex, footerText) {
     const embed = buildstandardembed(moderator, text, colorHex, footerText, attachmentUrl);
     return await targetuser.send({ embeds: [embed] }).catch(() => null);
@@ -511,6 +582,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       });
 
       await recordMessageMapping(ticketMsg.id, message.id, message.author.id, modchannel.id);
+      await recordusermessage(modchannel.id);
       if (settings.confirmemoji) await message.react(settings.confirmemoji).catch(() => null);
     } catch {
       if (settings.notsentemoji) await message.react(settings.notsentemoji).catch(() => null);
@@ -552,6 +624,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           unsub: 'unsubscribemessage',
           scheduled: 'scheduledclosemessage',
           scheduling: 'closeschedulingmessage',
+          rating: 'ratingmessage',
         };
         if (!validTypes[targetType] || !newMsg) {
           await usage('config error', `usage: \`${p}config response <${Object.keys(validTypes).join('|')}> <new message>\``);
@@ -631,6 +704,18 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         return true;
       }
 
+      // ticket ratings are off until a server turns them on
+      if (sub === 'ratings') {
+        const choice = { on: 'on', enable: 'on', off: 'off', disable: 'off' }[args[1]?.toLowerCase()];
+        if (!choice) {
+          await usage('config error', `ratings are **${settings.ratings === 'on' ? 'on' : 'off'}**.\nusage: \`${p}config ratings <on|off>\``);
+          return true;
+        }
+        await savesettings({ ratings: choice });
+        await usage('configuration updated', choice === 'on' ? 'ratings **on**. users rate tickets after they close.' : 'ratings **off**.');
+        return true;
+      }
+
       if (sub === 'presence') {
         const text = args.slice(1).join(' ').trim();
         if (!text) {
@@ -674,6 +759,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           `• \`${p}config confirmemoji <emoji>\`\n` +
           `• \`${p}config notsentemoji <emoji>\`\n` +
           `• \`${p}config presence <text>\`\n` +
+          `• \`${p}config ratings <on|off>\`\n` +
           `• \`${p}config imagelog <#channel>\`\n` +
           `• \`${p}config modmaillog <#channel>\`\n` +
           `• \`${p}status <online|idle|dnd> <text>\` (or \`/status\`)`
@@ -1122,6 +1208,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       const mirrored = buildstandardembed(message.author, replytext, settings.colors.mod, roleName, attachmentUrl);
       const ticketMsg = await message.channel.send({ embeds: [mirrored] });
       await recordMessageMapping(ticketMsg.id, dmSent.id, targetuser.id, message.channel.id);
+      await recordstaffreply(message.channel.id, message.author.id);
       return true;
     }
 
@@ -1210,6 +1297,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         const mirrored = buildstandardembed(message.author, textContent, settings.colors.mod, roleName, attachmentUrl);
         const ticketMsg = await message.channel.send({ embeds: [mirrored] });
         await recordMessageMapping(ticketMsg.id, dmSent.id, targetuser.id, message.channel.id);
+        await recordstaffreply(message.channel.id, message.author.id);
       }
     }
 
@@ -1458,6 +1546,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       transcriptfailures.delete(channel.id);
     }
 
+    if (closing.has(channel.id)) return;
+    closing.add(channel.id);
     activetickets.delete(targetUser.id);
     updatePublicStats(db, channel.guildId);
 
@@ -1489,17 +1579,22 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     await db
       .collection('tickets')
       .doc(channel.id)
-      .update({ status: 'closed', closedat: new Date(), transcripturl: logMessageUrl })
+      .update({ status: 'closed', closedat: new Date(), closedby: moderator.id, transcripturl: logMessageUrl })
       .catch((err) => console.error(`[${guildId}] failed to update ticket status:`, err));
 
     const userCloseEmbed = buildstandardembed(client.user, settings.closemessage, settings.colors.alert);
     await targetUser.send({ embeds: [userCloseEmbed] }).catch(() => {});
+    answered.delete(channel.id);
+    await askforrating(channel.id, targetUser, settings);
 
     await channel
       .send({ embeds: [buildconfigembed('closing ticket', 'this ticket will **close** in 5 seconds...', settings.colors.alert)] })
       .catch(() => {});
 
-    setTimeout(() => channel.delete().catch(() => {}), 5000);
+    setTimeout(() => {
+      closing.delete(channel.id);
+      channel.delete().catch(() => {});
+    }, 5000);
   }
 
   async function onMessage(message) {
@@ -1565,7 +1660,9 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   }
 
   async function onInteraction(interaction) {
-    if (stopped || !interaction.isChatInputCommand() || interaction.commandName !== 'status') return;
+    if (stopped) return;
+    if (interaction.isButton() && interaction.customId.startsWith('rate:')) return onrating(interaction);
+    if (!interaction.isChatInputCommand() || interaction.commandName !== 'status') return;
     if (interaction.guildId !== guildId) return;
 
     if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.Administrator)) {
