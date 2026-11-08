@@ -332,15 +332,19 @@ async function reconcileAll() {
   await Promise.all([...ids].map((id) => reconcile(id)));
 }
 
-function listen(collectionName, onChange) {
+// onLater runs after every snapshot but the first, once the in-memory map is already up to date
+function listen(collectionName, onChange, onLater = null) {
   return new Promise((resolve) => {
     let first = true;
     db.collection(collectionName).onSnapshot(
       (snap) => {
-        snap.docChanges().forEach((change) => onChange(change));
+        const changes = snap.docChanges();
+        changes.forEach((change) => onChange(change));
         if (first) {
           first = false;
           resolve();
+        } else if (onLater) {
+          onLater(changes);
         }
       },
       (err) => console.error(`[firestore] ${collectionName} listener error:`, err)
@@ -537,15 +541,24 @@ control.on(Events.InteractionCreate, async (i) => {
     console.warn('SUPPORT_GUILD_ID is not set.');
   }
 
-  await listen('blacklist', ({ type, doc }) => {
-    if (type === 'removed') blacklist.delete(doc.id);
-    else blacklist.set(doc.id, doc.data());
-  });
+  // one listener per collection: it updates the map first, then reconciles, so reconcile never sees stale data
+  await listen(
+    'blacklist',
+    ({ type, doc }) => {
+      if (type === 'removed') blacklist.delete(doc.id);
+      else blacklist.set(doc.id, doc.data());
+    },
+    () => reconcileAll()
+  );
 
-  await listen('whitelist', ({ type, doc }) => {
-    if (type === 'removed') licenses.delete(doc.id);
-    else licenses.set(doc.id, normalizeLicense(doc.id, doc.data()));
-  });
+  await listen(
+    'whitelist',
+    ({ type, doc }) => {
+      if (type === 'removed') licenses.delete(doc.id);
+      else licenses.set(doc.id, normalizeLicense(doc.id, doc.data()));
+    },
+    (changes) => changes.forEach((c) => reconcile(c.doc.id))
+  );
 
   await reconcileAll();
   // the support server runs on the control bot (not in `running`), so the dashboard gets a handle to it
@@ -569,8 +582,6 @@ control.on(Events.InteractionCreate, async (i) => {
   // expose the dashboard api on the permanent cloudflare tunnel hostname
   startTunnel().catch((err) => console.error('[tunnel] startup error:', err));
 
-  db.collection('whitelist').onSnapshot((snap) => snap.docChanges().forEach((c) => reconcile(c.doc.id)));
-  db.collection('blacklist').onSnapshot(() => reconcileAll());
 
   const outages = createOutageMonitor({ send: alertOwners });
   setInterval(() => {
