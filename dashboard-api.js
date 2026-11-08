@@ -11,7 +11,8 @@ const express = require('express');
 const cors = require('cors');
 const { FieldValue } = require('firebase-admin/firestore');
 const { buildStats, buildStaff, RANGES: STATS_RANGES, STAFF_RANGES } = require('./ticket-stats');
-const { createModmailInstance, NOTE_MAX_LENGTH } = require('./modmail');
+const { createModmailInstance, NOTE_MAX_LENGTH, DURATION_LIMITS } = require('./modmail');
+const ai = require('./ai');
 
 const DISCORD_API = 'https://discord.com/api/v10';
 // the discord app the website logs in with. this id is public, it is part of the login link.
@@ -38,6 +39,18 @@ const DEFAULTS = {
   closeschedulingmessage: 'scheduled close is cancelled',
   ratings: 'off',
   ratingmessage: 'how did we do? rate your ticket from 1 to 5.',
+  leavealert: 'on',
+  leavemessage: '**{user}** left the server. replies may not reach them anymore.',
+  anonymous: 'off',
+  anonymousname: 'staff team',
+  messagecooldown: 0,
+  minaccountage: 0,
+  minservertime: 0,
+  requiredroles: [],
+  confirmticket: 'off',
+  confirmmessage: 'you are about to open a ticket with the staff team. do you want to continue?',
+  autoclose: 0,
+  aisummary: 'off',
   confirmemoji: '\u2705',
   notsentemoji: '\u274c',
   modcategoryid: '',
@@ -49,6 +62,7 @@ const DEFAULTS = {
 };
 
 // type: text (required text) | emoji (text, may be empty) | enum | id (snowflake, may be empty) | idlist
+//       | seconds (whole number of seconds, 0 = off, otherwise within DURATION_LIMITS from modmail.js)
 const SETTINGS_FIELDS = {
   prefix: { type: 'text', max: 5, allowSpaces: false },
   presence: { type: 'text', max: 128, allowSpaces: true },
@@ -62,6 +76,19 @@ const SETTINGS_FIELDS = {
   closeschedulingmessage: { type: 'text', max: 2000, allowSpaces: true },
   ratings: { type: 'enum', values: ['on', 'off'] },
   ratingmessage: { type: 'text', max: 2000, allowSpaces: true },
+  leavealert: { type: 'enum', values: ['on', 'off'] },
+  leavemessage: { type: 'text', max: 2000, allowSpaces: true }, // {user} and {id} are filled in by the bot
+  anonymous: { type: 'enum', values: ['on', 'off'] }, // auto-anonymous ?r and saved messages
+  anonymousname: { type: 'text', max: 80, allowSpaces: true },
+  // security: checked when a dm would open a new ticket (the cooldown applies to every dm)
+  messagecooldown: { type: 'seconds' },
+  minaccountage: { type: 'seconds' },
+  minservertime: { type: 'seconds' },
+  requiredroles: { type: 'idlist', max: 25 },
+  confirmticket: { type: 'enum', values: ['on', 'off'] },
+  confirmmessage: { type: 'text', max: 2000, allowSpaces: true },
+  autoclose: { type: 'seconds' },
+  aisummary: { type: 'enum', values: ['on', 'off'] },
   confirmemoji: { type: 'emoji', max: 64 },
   notsentemoji: { type: 'emoji', max: 64 },
   modcategoryid: { type: 'id' },
@@ -476,6 +503,8 @@ function startDashboardApi({ db, running, support = null, port }) {
       for (const [key, rule] of Object.entries(SETTINGS_FIELDS)) {
         if (rule.type === 'idlist') {
           out[key] = Array.isArray(data[key]) ? data[key].map(String) : [];
+        } else if (rule.type === 'seconds') {
+          out[key] = Number.isInteger(data[key]) ? data[key] : DEFAULTS[key];
         } else {
           out[key] = typeof data[key] === 'string' ? data[key] : DEFAULTS[key];
         }
@@ -485,6 +514,10 @@ function startDashboardApi({ db, running, support = null, port }) {
         const n = data.colors?.[k];
         out.colors[k] = colorToHex(typeof n === 'number' ? n : DEFAULTS.colors[k]);
       });
+      // read only: whether this bot has an ai provider set up, so the form can explain a disabled switch
+      out.aiavailable = ai.configured();
+      // read only: the allowed range for each duration, in seconds
+      out.durationlimits = DURATION_LIMITS;
       res.json(out);
     } catch (err) {
       console.error('[dashboard] settings read failed:', err);
@@ -512,6 +545,14 @@ function startDashboardApi({ db, running, support = null, port }) {
         if (ids.length > rule.max) return bad(`${key} has too many entries (max ${rule.max})`);
         if (!ids.every(isSnowflake)) return bad(`${key} must only contain discord ids`);
         patch[key] = ids;
+        continue;
+      }
+
+      if (rule.type === 'seconds') {
+        const [min, max] = DURATION_LIMITS[key];
+        if (!Number.isInteger(value) || value < 0) return bad(`${key} must be a whole number of seconds`);
+        if (value !== 0 && (value < min || value > max)) return bad(`${key} must be 0 (off) or between ${min} and ${max} seconds`);
+        patch[key] = value;
         continue;
       }
 
@@ -566,7 +607,8 @@ function startDashboardApi({ db, running, support = null, port }) {
       const changes = [];
       for (const [key, value] of Object.entries(patch)) {
         if (key === 'colors' || key === 'presenceset') continue;
-        const old = typeof before[key] === 'string' || Array.isArray(before[key]) ? before[key] : DEFAULTS[key];
+        const old =
+          typeof before[key] === 'string' || typeof before[key] === 'number' || Array.isArray(before[key]) ? before[key] : DEFAULTS[key];
         if (show(old) !== show(value)) changes.push({ field: key, from: show(old), to: show(value) });
       }
       if (patch.colors) {

@@ -131,7 +131,8 @@ const control = new Client({
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildMembers,
   ],
-  partials: [Partials.Channel, Partials.Message],
+  // GuildMember: the support server's leave alerts need it, discord.js drops leave events for uncached members otherwise
+  partials: [Partials.Channel, Partials.Message, Partials.GuildMember],
 });
 
 const isBlacklisted = (lic) => blacklist.has(lic.guildid) || blacklist.has(lic.ownerid);

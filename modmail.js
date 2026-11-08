@@ -16,6 +16,39 @@ const {
 } = require('discord.js');
 const { Octokit } = require('@octokit/rest');
 const { FieldValue } = require('firebase-admin/firestore');
+const ai = require('./ai');
+
+// durations are stored in seconds; 0 means the check is off. [min, max] when turned on.
+// the dashboard api checks against the same table.
+const DURATION_LIMITS = {
+  messagecooldown: [1, 3600],
+  minaccountage: [60, 365 * 86400],
+  minservertime: [60, 365 * 86400],
+  autoclose: [600, 30 * 86400],
+};
+
+// "30s", "10m", "12h", "7d", "2w" -> seconds. "off" / "0" -> 0. anything else -> null
+function parseduration(input) {
+  const s = String(input ?? '').trim().toLowerCase();
+  if (['off', 'none', '0', 'disable', 'disabled'].includes(s)) return 0;
+  const m = s.match(/^(\d+(?:\.\d+)?)\s*(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?)$/);
+  if (!m) return null;
+  const mult = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[m[2][0]];
+  return Math.round(parseFloat(m[1]) * mult);
+}
+
+function formatduration(seconds) {
+  const units = [
+    [604800, 'week'],
+    [86400, 'day'],
+    [3600, 'hour'],
+    [60, 'minute'],
+    [1, 'second'],
+  ];
+  const [size, name] = units.find(([u]) => seconds >= u && seconds % u === 0) || [1, 'second'];
+  const n = seconds / size;
+  return `${n} ${name}${n === 1 ? '' : 's'}`;
+}
 
 const octokit = process.env.GITHUB_TOKEN ? new Octokit({ auth: process.env.GITHUB_TOKEN }) : null;
 
@@ -31,6 +64,19 @@ const defaultsettings = {
   closemessage: 'your ticket has been closed. if you need further assistance, feel free to send another message.',
   ratings: 'off',
   ratingmessage: 'how did we do? rate your ticket from 1 to 5.',
+  leavealert: 'on',
+  leavemessage: '**{user}** left the server. replies may not reach them anymore.',
+  anonymous: 'off', // on: ?r and saved messages are anonymous unless staff use them some other way
+  anonymousname: 'staff team',
+  // security: checked when a dm would open a new ticket (cooldown applies to every dm)
+  messagecooldown: 0,
+  minaccountage: 0,
+  minservertime: 0,
+  requiredroles: [],
+  confirmticket: 'off',
+  confirmmessage: 'you are about to open a ticket with the staff team. do you want to continue?',
+  autoclose: 0, // seconds with no user message or staff reply before a ticket closes itself
+  aisummary: 'off', // sends ticket text to the ai provider, so each server opts in
   blockmessage: 'you are currently blocked from using modmail.',
   subscribemessage: 'you have **subscribed to** notifications for this ticket.',
   unsubscribemessage: 'you have **unsubscribed from** notifications for this ticket.',
@@ -222,7 +268,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       GatewayIntentBits.GuildMessageReactions,
       GatewayIntentBits.DirectMessageReactions,
     ],
-    partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
+    // GuildMember: discord.js drops member-leave events for uncached members without it (everyone after a restart)
+    partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User, Partials.GuildMember],
   });
 
   const activetickets = new Map();
@@ -231,6 +278,11 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   const ticketlocks = new Map(); // userId -> the ticket lookup or creation in progress
   const answered = new Set(); // tickets that already have their first staff reply saved
   const closing = new Set(); // tickets in their last 5 seconds, so a second close does not run again
+  const lastdm = new Map(); // userId -> { at, warned } for the message cooldown
+  const pendingtickets = new Map(); // userId -> { messages, at, prompted } waiting for "open ticket?"
+  const summaryat = new Map(); // channelId -> last ?summary time
+  const PENDING_MS = 5 * 60 * 1000;
+  let autoclosetimer = null;
   let stopped = false;
 
   let settingsCache = null;
@@ -411,15 +463,47 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     return modchannel;
   }
 
-  async function recordMessageMapping(ticketMessageId, dmMessageId, userId, channelId) {
+  // anonymous is saved so ?edit can rebuild the user's copy without revealing who sent it
+  async function recordMessageMapping(ticketMessageId, dmMessageId, userId, channelId, anonymous = false) {
     await db.collection('messagerecord').doc(ticketMessageId).set({
       dmmessageid: dmMessageId,
       ticketmessageid: ticketMessageId,
       userid: userId,
       channelid: channelId,
       guildid: guildId,
+      anonymous,
       timestamp: new Date(),
     });
+  }
+
+  // who the user sees on an anonymous reply: the server's name for its staff and the server icon
+  function anonsender(settings, guild) {
+    const name = settings.anonymousname || defaultsettings.anonymousname;
+    return {
+      tag: name,
+      username: name,
+      displayAvatarURL: () => guild?.iconURL({ extension: 'png' }) || client.user.displayAvatarURL(),
+    };
+  }
+
+  // sends a staff message to the user and mirrors it in the ticket. the mirror always shows the real sender,
+  // so staff can see who wrote an anonymous reply. returns the dm, or null when it could not be delivered.
+  async function sendstaffmessage(message, targetuser, member, settings, text, attachmentUrl, { anonymous, deleteSource }) {
+    const roleName = gethighestpermissionrole(member);
+    const sender = anonymous ? anonsender(settings, message.guild) : message.author;
+    const dmSent = await sendreplytouser(targetuser, sender, text, attachmentUrl, settings.colors.mod, anonymous ? null : roleName);
+    if (!dmSent) return null;
+
+    const mirrored = buildstandardembed(message.author, text, settings.colors.mod, anonymous ? `anonymous • ${roleName}` : roleName, attachmentUrl);
+    const [, ticketMsg] = await Promise.all([
+      deleteSource ? message.delete().catch(() => null) : null,
+      message.channel.send({ embeds: [mirrored] }),
+    ]);
+    await Promise.all([
+      recordMessageMapping(ticketMsg.id, dmSent.id, targetuser.id, message.channel.id, anonymous),
+      recordstaffreply(message.channel.id, message.author.id),
+    ]);
+    return dmSent;
   }
 
   // for the dashboard stats: the first staff reply and how many replies each staff member sent.
@@ -532,13 +616,90 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     await logChannel.send({ embeds: [logEmbed] }).catch(() => null);
   }
 
-  async function handleDM(message) {
+  // seconds left before this user may send another dm, or 0 (which also starts their next cooldown)
+  function cooldownleft(userId, settings) {
+    const cooldown = Number(settings.messagecooldown) || 0;
+    if (!cooldown) return 0;
+    const now = Date.now();
+    const entry = lastdm.get(userId);
+    if (entry && now - entry.at < cooldown * 1000) return Math.ceil((cooldown * 1000 - (now - entry.at)) / 1000);
+    if (lastdm.size > 5000) lastdm.clear();
+    lastdm.set(userId, { at: now, warned: false });
+    return 0;
+  }
+
+  // why this member may not open a new ticket, or null when they may
+  function ticketgate(user, member, settings) {
+    const accountAge = Number(settings.minaccountage) || 0;
+    if (accountAge && Date.now() - user.createdTimestamp < accountAge * 1000) {
+      return `your discord account must be at least **${formatduration(accountAge)}** old to open a ticket.`;
+    }
+    const serverTime = Number(settings.minservertime) || 0;
+    if (serverTime && member.joinedTimestamp && Date.now() - member.joinedTimestamp < serverTime * 1000) {
+      return `you must be in the server for at least **${formatduration(serverTime)}** before opening a ticket.`;
+    }
+    const roles = settings.requiredroles || [];
+    if (roles.length && !roles.some((id) => member.roles.cache.has(id))) {
+      return 'you do not have a role that is allowed to open tickets.';
+    }
+    return null;
+  }
+
+  // holds the user's messages and asks "open a ticket?". the buttons are handled by onticketconfirm
+  async function askticketconfirm(message, settings) {
+    const now = Date.now();
+    let pending = pendingtickets.get(message.author.id);
+    if (!pending || now - pending.at > PENDING_MS) pending = { messages: [], at: now, prompted: false };
+    if (pending.messages.length < 10) pending.messages.push(message);
+    if (pendingtickets.size > 5000) pendingtickets.clear();
+    pendingtickets.set(message.author.id, pending);
+    if (pending.prompted) return;
+    pending.prompted = true;
+
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('openticket:yes').setLabel('open ticket').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId('openticket:no').setLabel('cancel').setStyle(ButtonStyle.Secondary)
+    );
+    const embed = buildstandardembed(client.user, settings.confirmmessage || defaultsettings.confirmmessage, settings.colors.alert);
+    await message.channel.send({ embeds: [embed], components: [row] }).catch(() => null);
+  }
+
+  async function onticketconfirm(interaction) {
+    const settings = await getsettings();
+    const pending = pendingtickets.get(interaction.user.id);
+    pendingtickets.delete(interaction.user.id);
+    const answer = (text) =>
+      interaction.update({ embeds: [buildstandardembed(client.user, text, settings.colors.alert)], components: [] }).catch(() => null);
+
+    if (interaction.customId !== 'openticket:yes') return answer('no ticket was opened. send a message any time to try again.');
+    if (!pending || Date.now() - pending.at > PENDING_MS) return answer('this request expired. send your message again to open a ticket.');
+
+    await answer('opening your ticket...');
+    for (const msg of pending.messages) await handleDM(msg, { confirmed: true });
+  }
+
+  async function handleDM(message, { confirmed = false } = {}) {
     const settings = await getsettings();
 
     const blockDoc = await db.collection('blocks').doc(`${guildId}_${message.author.id}`).get();
     if (blockDoc.exists) {
       const blockEmbed = buildstandardembed(client.user, settings.blockmessage, settings.colors.alert);
       return message.channel.send({ embeds: [blockEmbed] });
+    }
+
+    // messages already accepted before the "open ticket?" question are not held back again
+    if (!confirmed) {
+      const wait = cooldownleft(message.author.id, settings);
+      if (wait > 0) {
+        if (settings.notsentemoji) await message.react(settings.notsentemoji).catch(() => null);
+        const entry = lastdm.get(message.author.id);
+        if (entry && !entry.warned) {
+          entry.warned = true;
+          const slow = buildstandardembed(client.user, `slow down. you can send another message in **${wait}s**.`, settings.colors.alert);
+          await message.channel.send({ embeds: [slow] }).catch(() => null);
+        }
+        return;
+      }
     }
 
     const guild = client.guilds.cache.get(guildId) || (await client.guilds.fetch(guildId).catch(() => null));
@@ -549,9 +710,17 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       if (existing) return { channel: existing };
       const member = await guild.members.fetch(message.author.id).catch(() => null);
       if (!member) return { notMember: true };
+      const refused = ticketgate(message.author, member, settings);
+      if (refused) return { refused };
+      if (settings.confirmticket === 'on' && !confirmed) return { confirm: true };
       return { channel: await createTicketForUser(guild, message.author, settings) };
     });
     if (opened.notMember) return message.channel.send('you must be a member of the server to open a ticket.');
+    if (opened.refused) {
+      if (settings.notsentemoji) await message.react(settings.notsentemoji).catch(() => null);
+      return message.channel.send({ embeds: [buildstandardembed(client.user, opened.refused, settings.colors.alert)] });
+    }
+    if (opened.confirm) return askticketconfirm(message, settings);
     const modchannel = opened.channel;
 
     if (!modchannel) {
@@ -646,6 +815,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           scheduled: 'scheduledclosemessage',
           scheduling: 'closeschedulingmessage',
           rating: 'ratingmessage',
+          leave: 'leavemessage',
+          confirm: 'confirmmessage',
         };
         if (!validTypes[targetType] || !newMsg) {
           await usage('config error', `usage: \`${p}config response <${Object.keys(validTypes).join('|')}> <new message>\``);
@@ -737,6 +908,132 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         return true;
       }
 
+      // durations: cooldown between dms, minimum account age, minimum time in the server, auto close
+      const durationKeys = { cooldown: 'messagecooldown', accountage: 'minaccountage', servertime: 'minservertime', autoclose: 'autoclose' };
+      if (durationKeys[sub]) {
+        const key = durationKeys[sub];
+        const [min, max] = DURATION_LIMITS[key];
+        const current = Number(settings[key]) || 0;
+        const describe = (s) => (s ? `**${formatduration(s)}**` : '**off**');
+        if (!args[1]) {
+          await usage('config error', `${sub} is ${describe(current)}.\nusage: \`${p}config ${sub} <time|off>\` (for example 30s, 10m, 12h, 7d)`);
+          return true;
+        }
+        const seconds = parseduration(args.slice(1).join(''));
+        if (seconds === null) {
+          await usage('config error', `that is not a time. use something like 30s, 10m, 12h or 7d, or \`off\`.`);
+          return true;
+        }
+        if (seconds !== 0 && (seconds < min || seconds > max)) {
+          await usage('config error', `${sub} must be between **${formatduration(min)}** and **${formatduration(max)}**, or \`off\`.`);
+          return true;
+        }
+        await savesettings({ [key]: seconds });
+        const what = {
+          cooldown: 'users must wait %s between messages.',
+          accountage: 'accounts younger than %s cannot open tickets.',
+          servertime: 'members must be in the server for %s before opening a ticket.',
+          autoclose: 'tickets close after %s with no user message or staff reply.',
+        }[sub];
+        await usage('configuration updated', seconds ? what.replace('%s', `**${formatduration(seconds)}**`) : `${sub} **off**.`);
+        return true;
+      }
+
+      if (sub === 'requiredrole') {
+        const input = args[1];
+        const roles = [...(settings.requiredroles || [])];
+        if (!input) {
+          const list = roles.length ? roles.map((id) => `<@&${id}>`).join(', ') : 'none, anyone can open a ticket';
+          await usage('config error', `required roles: ${list}.\nusage: \`${p}config requiredrole <&role|role_id|clear>\` (adds it, or removes it if it is already there)`);
+          return true;
+        }
+        if (input.toLowerCase() === 'clear') {
+          await savesettings({ requiredroles: [] });
+          await usage('configuration updated', 'required roles cleared. anyone in the server can open a ticket.');
+          return true;
+        }
+        const roleId = input.replace(/[<@&>]/g, '');
+        const role = /^\d{17,20}$/.test(roleId) ? await message.guild.roles.fetch(roleId).catch(() => null) : null;
+        if (!role) {
+          await usage('config error', 'that role was not found in this server.');
+          return true;
+        }
+        const index = roles.indexOf(roleId);
+        if (index > -1) roles.splice(index, 1);
+        else if (roles.length >= 25) {
+          await usage('config error', 'you can have up to 25 required roles.');
+          return true;
+        } else roles.push(roleId);
+        await savesettings({ requiredroles: roles });
+        await usage(
+          'configuration updated',
+          index > -1
+            ? `removed <@&${roleId}>. ${roles.length ? 'users need one of the remaining required roles.' : 'anyone in the server can open a ticket.'}`
+            : `added <@&${roleId}>. users need one of the required roles to open a ticket.`
+        );
+        return true;
+      }
+
+      if (sub === 'confirm' || sub === 'aisummary') {
+        const key = sub === 'confirm' ? 'confirmticket' : 'aisummary';
+        const choice = { on: 'on', enable: 'on', off: 'off', disable: 'off' }[args[1]?.toLowerCase()];
+        if (!choice) {
+          await usage('config error', `${sub} is **${settings[key] === 'on' ? 'on' : 'off'}**.\nusage: \`${p}config ${sub} <on|off>\``);
+          return true;
+        }
+        if (key === 'aisummary' && choice === 'on' && !ai.configured()) {
+          await usage('config error', 'ai summaries are not set up on this bot yet, so they cannot be turned on.');
+          return true;
+        }
+        await savesettings({ [key]: choice });
+        const text =
+          key === 'confirmticket'
+            ? choice === 'on'
+              ? `users are asked to confirm before a ticket opens. change the question with \`${p}config response confirm <message>\`.`
+              : 'tickets open as soon as a user sends a message.'
+            : choice === 'on'
+              ? `ai summaries **on**. use \`${p}summary\` in a ticket, and closed tickets get a summary in the log channel. ticket messages are sent to the ai provider to make them.`
+              : 'ai summaries **off**.';
+        await usage('configuration updated', text);
+        return true;
+      }
+
+      // on/off switches: leave alerts are on until turned off, auto-anonymous replies are off until turned on
+      if (sub === 'leavealert' || sub === 'anonymous') {
+        const choice = { on: 'on', enable: 'on', off: 'off', disable: 'off' }[args[1]?.toLowerCase()];
+        const current = settings[sub] === 'on' ? 'on' : 'off';
+        if (!choice) {
+          await usage('config error', `${sub} is **${current}**.\nusage: \`${p}config ${sub} <on|off>\``);
+          return true;
+        }
+        await savesettings({ [sub]: choice });
+        const text =
+          sub === 'leavealert'
+            ? choice === 'on'
+              ? `leave alerts **on**. tickets show a message when their user leaves the server. change it with \`${p}config response leave <message>\`.`
+              : 'leave alerts **off**.'
+            : choice === 'on'
+              ? `auto-anonymous **on**. \`${p}r\` and saved messages are sent as **${settings.anonymousname || defaultsettings.anonymousname}**.`
+              : `auto-anonymous **off**. use \`${p}ar\` or \`${p}a <message>\` to send anonymously.`;
+        await usage('configuration updated', text);
+        return true;
+      }
+
+      if (sub === 'anonname') {
+        const name = args.slice(1).join(' ').trim();
+        if (!name) {
+          await usage('config error', `anonymous replies are sent as **${settings.anonymousname || defaultsettings.anonymousname}**.\nusage: \`${p}config anonname <name>\``);
+          return true;
+        }
+        if (name.length > 80) {
+          await usage('config error', 'the anonymous name can be up to 80 characters.');
+          return true;
+        }
+        await savesettings({ anonymousname: name });
+        await usage('configuration updated', `anonymous replies are now sent as **${name.toLowerCase()}**.`);
+        return true;
+      }
+
       if (sub === 'presence') {
         const text = args.slice(1).join(' ').trim();
         if (!text) {
@@ -781,6 +1078,16 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           `• \`${p}config notsentemoji <emoji>\`\n` +
           `• \`${p}config presence <text>\`\n` +
           `• \`${p}config ratings <on|off>\`\n` +
+          `• \`${p}config leavealert <on|off>\` (message: \`${p}config response leave <text>\`, use {user} and {id})\n` +
+          `• \`${p}config anonymous <on|off>\` (auto-anonymous replies)\n` +
+          `• \`${p}config anonname <name>\`\n` +
+          `• \`${p}config cooldown <time|off>\` (time between a user's messages)\n` +
+          `• \`${p}config accountage <time|off>\` (minimum account age to open a ticket)\n` +
+          `• \`${p}config servertime <time|off>\` (minimum time in the server to open a ticket)\n` +
+          `• \`${p}config requiredrole <&role|role_id|clear>\`\n` +
+          `• \`${p}config confirm <on|off>\` (ask before a ticket opens)\n` +
+          `• \`${p}config autoclose <time|off>\`\n` +
+          `• \`${p}config aisummary <on|off>\`\n` +
           `• \`${p}config imagelog <#channel>\`\n` +
           `• \`${p}config modmaillog <#channel>\`\n` +
           `• \`${p}status <online|idle|dnd> <text>\` (or \`/status\`)`
@@ -1064,6 +1371,108 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     });
   }
 
+  const SUMMARY_MAX_LINES = 400;
+
+  // turns ticket channel messages into "who: text" lines for the ai. relayed user messages carry a
+  // "message id:" footer; mirrored staff replies carry the staff member as the embed author.
+  // bot notices (no author, or the bot itself) and commands are left out; staff notes are kept.
+  function summaryinput(messages, targetUser, prefix) {
+    const botName = (client.user.tag || client.user.username).toLowerCase();
+    const prefixes = [prefix, ';'].filter(Boolean);
+    const lines = [];
+
+    for (const msg of messages) {
+      let who = null;
+      let text = '';
+      if (msg.author.bot) {
+        if (msg.author.id !== client.user.id) continue;
+        const embed = msg.embeds[0];
+        const name = embed?.author?.name;
+        if (!name || name === botName) continue;
+        if (embed.footer?.text?.startsWith('user id:')) continue; // the "ticket created" card about the user
+        who = embed.footer?.text?.startsWith('message id:') ? 'user' : `staff (${name})`;
+        text = embed.description || '';
+      } else if (msg.author.id === targetUser.id) {
+        who = 'user';
+        text = msg.content || '';
+      } else {
+        const content = msg.content || '';
+        const used = prefixes.find((pre) => content.startsWith(pre));
+        if (used) {
+          const note = content.slice(used.length).match(/^\s*note\s+([\s\S]+)/i);
+          if (!note) continue;
+          who = `staff note (${msg.author.username})`;
+          text = note[1];
+        } else {
+          who = `staff chat (${msg.author.username})`;
+          text = content;
+        }
+      }
+      const attachment = msg.attachments?.size ? ' [attachment]' : '';
+      text = text.trim();
+      if (!text && !attachment) continue;
+      lines.push(`${who}: ${text}${attachment}`);
+    }
+
+    if (!lines.length) return null;
+    const total = lines.length;
+    const kept = lines.slice(-SUMMARY_MAX_LINES);
+    return { text: kept.join('\n'), total, kept: kept.length };
+  }
+
+  function summaryembed(summary, input, settings) {
+    const scope = input.kept < input.total ? `last ${input.kept} of ${input.total} messages • ` : '';
+    return buildconfigembed('ticket summary', summary.slice(0, 4000), settings.colors.alert, `${scope}ai summary, check before relying on it`);
+  }
+
+  async function postclosesummary(logMessage, ticketId, messages, targetUser, settings) {
+    try {
+      const input = summaryinput(messages, targetUser, settings.prefix);
+      if (!input) return;
+      const summary = await ai.summarize(guildId, input.text);
+      await logMessage.reply({ embeds: [summaryembed(summary, input, settings)], allowedMentions: { parse: [] } }).catch(() => null);
+      await db.collection('tickets').doc(ticketId).update({ summary: summary.slice(0, 4000), summaryat: new Date() }).catch(() => null);
+    } catch (err) {
+      if (!(err instanceof ai.SummaryError) || err.log) console.error(`[${guildId}] [ai] close summary failed:`, err.message);
+    }
+  }
+
+  // closes tickets that have had no user message or staff reply for the server's autoclose time
+  async function autoclosesweep() {
+    if (stopped) return;
+    const settings = await getsettings();
+    const limit = Number(settings.autoclose) || 0;
+    if (!limit) return;
+    const guild = client.guilds.cache.get(guildId);
+    if (!guild) return;
+
+    const snap = await db.collection('tickets').where('guildid', '==', guildId).where('status', '==', 'open').get();
+    const ms = (t) => (t && typeof t.toMillis === 'function' ? t.toMillis() : 0);
+    for (const doc of snap.docs) {
+      if (stopped) return;
+      const t = doc.data();
+      const last = Math.max(ms(t.lastusermessageat), ms(t.lastreplyat), ms(t.createdat));
+      if (!last || Date.now() - last < limit * 1000) continue;
+      if (scheduledCloses.has(doc.id) || closing.has(doc.id)) continue;
+
+      const channel = await guild.channels.fetch(doc.id).catch(() => null);
+      const user = channel ? await client.users.fetch(String(t.userid)).catch(() => null) : null;
+      if (!channel || !user) continue;
+      await channel
+        .send({ embeds: [buildconfigembed('auto close', `closing: no messages for **${formatduration(limit)}**.`, settings.colors.alert)] })
+        .catch(() => null);
+      await closeticket(channel, user, settings, client.user).catch((err) => console.error(`[${guildId}] auto close failed:`, err));
+    }
+  }
+
+  function startautoclose() {
+    if (autoclosetimer) return;
+    autoclosetimer = setInterval(() => {
+      autoclosesweep().catch((err) => console.error(`[${guildId}] auto close sweep failed:`, err.message));
+    }, 5 * 60 * 1000);
+    autoclosetimer.unref?.();
+  }
+
   async function handleTicketCommand(message, command, args, settings, targetuser, member, activePrefix) {
     const p = settings.prefix;
     const usage = (title, text) => info(message, settings, title, text);
@@ -1082,6 +1491,26 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         at: new Date(),
       });
       return usage('note saved', `run \`${p}notes\` to see the notes on this ticket.`);
+    }
+
+    if (command === 'summary') {
+      if (!ai.configured()) return usage('summary', 'ai summaries are not set up on this bot.');
+      if (settings.aisummary !== 'on') return usage('summary', `ai summaries are off. an admin can turn them on with \`${p}config aisummary on\`.`);
+      const last = summaryat.get(message.channel.id) || 0;
+      if (Date.now() - last < 30000) return usage('summary', 'a summary was just made for this ticket. try again in a few seconds.');
+      summaryat.set(message.channel.id, Date.now());
+      if (summaryat.size > 5000) summaryat.clear();
+
+      await message.channel.sendTyping().catch(() => null);
+      const messages = await fetchallmessages(message.channel);
+      const input = summaryinput(messages, targetuser, settings.prefix);
+      if (!input) return usage('summary', 'there is nothing to summarize in this ticket yet.');
+      try {
+        const summary = await ai.summarize(guildId, input.text);
+        return message.reply({ embeds: [summaryembed(summary, input, settings)] });
+      } catch (err) {
+        return usage('summary error', err instanceof ai.SummaryError ? err.message : 'the summary could not be made.');
+      }
     }
 
     if (command === 'notes') {
@@ -1161,15 +1590,20 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       if (!recordDoc.exists || recordDoc.data().guildid !== guildId) return usage('edit error', 'message record not found.');
 
       const data = recordDoc.data();
-      const updatedEmbed = buildstandardembed(message.author, newText, settings.colors.mod, gethighestpermissionrole(member));
+      const roleName = gethighestpermissionrole(member);
+      // an anonymous reply stays anonymous for the user; only the ticket copy shows who edited it
+      const dmEmbed = data.anonymous
+        ? buildstandardembed(anonsender(settings, message.guild), newText, settings.colors.mod)
+        : buildstandardembed(message.author, newText, settings.colors.mod, roleName);
+      const ticketEmbed = buildstandardembed(message.author, newText, settings.colors.mod, data.anonymous ? `anonymous • ${roleName}` : roleName);
 
       const targetDM = await targetuser.createDM().catch(() => null);
       if (targetDM) {
         const dmMsg = await targetDM.messages.fetch(data.dmmessageid).catch(() => null);
-        if (dmMsg) await dmMsg.edit({ embeds: [updatedEmbed] }).catch(() => null);
+        if (dmMsg) await dmMsg.edit({ embeds: [dmEmbed] }).catch(() => null);
       }
       const ticketMsg = await message.channel.messages.fetch(data.ticketmessageid).catch(() => null);
-      if (ticketMsg) await ticketMsg.edit({ embeds: [updatedEmbed] }).catch(() => null);
+      if (ticketMsg) await ticketMsg.edit({ embeds: [ticketEmbed] }).catch(() => null);
 
       await message.delete().catch(() => null);
       return true;
@@ -1204,7 +1638,9 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       }
     }
 
-    if (command === 'r' || command === 'reply') {
+    // ?ar is always anonymous; ?r follows the server's auto-anonymous setting
+    const anonreply = command === 'ar' || command === 'areply';
+    if (command === 'r' || command === 'reply' || anonreply) {
       if (cancelscheduledclose(message.channel)) {
         await message.channel.send({
           embeds: [buildconfigembed('scheduled close', settings.closeschedulingmessage, settings.colors.alert)],
@@ -1218,23 +1654,24 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         });
       }
 
-      const roleName = gethighestpermissionrole(member);
-      const dmSent = await sendreplytouser(targetuser, message.author, replytext, attachmentUrl, settings.colors.mod, roleName);
+      const anonymous = anonreply || settings.anonymous === 'on';
+      const dmSent = await sendstaffmessage(message, targetuser, member, settings, replytext, attachmentUrl, { anonymous, deleteSource: true });
       if (!dmSent) {
         return message.reply({
           embeds: [buildstandardembed(message.author, 'warning: message could not be delivered to the user (dms may be closed).', settings.colors.alert)],
         });
       }
+      return true;
+    }
 
-      const mirrored = buildstandardembed(message.author, replytext, settings.colors.mod, roleName, attachmentUrl);
-      const [, ticketMsg] = await Promise.all([
-        message.delete().catch(() => null),
-        message.channel.send({ embeds: [mirrored] }),
-      ]);
-      await Promise.all([
-        recordMessageMapping(ticketMsg.id, dmSent.id, targetuser.id, message.channel.id),
-        recordstaffreply(message.channel.id, message.author.id),
-      ]);
+    // ?a <message_name> sends a saved message anonymously
+    if (command === 'a' || command === 'anon') {
+      const name = args[0]?.toLowerCase();
+      if (!name) return usage('anonymous error', `usage: \`${p}a <message_name>\``);
+      const msgDoc = await db.collection('messages').doc(`${guildId}_${name}`).get();
+      if (!msgDoc.exists) return usage('anonymous error', `message **${name}** does not exist.`);
+      await message.delete().catch(() => null);
+      await handlemessageexecution(message, targetuser, msgDoc.data().instruction, settings, member, true);
       return true;
     }
 
@@ -1274,7 +1711,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     return Boolean(role) && member.permissions.has(role.permissions);
   }
 
-  async function handlemessageexecution(message, targetuser, template, settings, member) {
+  async function handlemessageexecution(message, targetuser, template, settings, member, forceanonymous = false) {
     let textContent = template;
     const rolesToAdd = [];
     const rolesToRemove = [];
@@ -1310,20 +1747,15 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
     textContent = textContent.trim();
     const attachmentUrl = message.attachments.first() ? message.attachments.first().url : null;
-    const roleName = gethighestpermissionrole(member);
 
     if (textContent.length > 0 || attachmentUrl) {
-      const dmSent = await sendreplytouser(targetuser, message.author, textContent, attachmentUrl, settings.colors.mod, roleName);
+      const anonymous = forceanonymous || settings.anonymous === 'on';
+      const dmSent = await sendstaffmessage(message, targetuser, member, settings, textContent, attachmentUrl, { anonymous, deleteSource: false });
       if (!dmSent) {
         if (settings.notsentemoji) await message.react(settings.notsentemoji).catch(() => null);
         await message.channel.send({
           embeds: [buildstandardembed(message.author, 'warning: message could not be delivered to user.', settings.colors.alert)],
         });
-      } else {
-        const mirrored = buildstandardembed(message.author, textContent, settings.colors.mod, roleName, attachmentUrl);
-        const ticketMsg = await message.channel.send({ embeds: [mirrored] });
-        await recordMessageMapping(ticketMsg.id, dmSent.id, targetuser.id, message.channel.id);
-        await recordstaffreply(message.channel.id, message.author.id);
       }
     }
 
@@ -1600,6 +2032,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           .send({ embeds: [buildconfigembed('', desc, settings.colors.alert)] })
           .catch(() => null);
         if (sent) logMessageUrl = sent.url;
+        // runs in the background on the messages already fetched, so it never holds up the close
+        if (sent && settings.aisummary === 'on' && ai.configured()) postclosesummary(sent, channel.id, messages, targetUser, settings);
       }
     }
 
@@ -1690,6 +2124,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   async function onInteraction(interaction) {
     if (stopped) return;
     if (interaction.isButton() && interaction.customId.startsWith('rate:')) return onrating(interaction);
+    if (interaction.isButton() && interaction.customId.startsWith('openticket:')) return onticketconfirm(interaction);
     if (!interaction.isChatInputCommand() || interaction.commandName !== 'status') return;
     if (interaction.guildId !== guildId) return;
 
@@ -1820,13 +2255,33 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
   const onClientError = (err) => console.error(`[${guildId}] client error:`, err);
 
+  // tells staff in the ticket when its user leaves the server (the support bot sees every server, so check the id)
+  const onMemberRemove = async (member) => {
+    try {
+      if (stopped || member.guild?.id !== guildId) return;
+      const settings = await getsettings();
+      if (settings.leavealert === 'off') return;
+
+      const channel = await findOpenTicketChannel(member.guild, member.id);
+      if (!channel) return;
+
+      const name = (member.user?.tag || member.user?.username || member.id).toLowerCase();
+      const text = (settings.leavemessage || defaultsettings.leavemessage).replaceAll('{user}', name).replaceAll('{id}', member.id);
+      await channel.send({ embeds: [buildconfigembed('user left the server', text, settings.colors.alert)] });
+    } catch (err) {
+      console.error(`[${guildId}] member leave error:`, err);
+    }
+  };
+
   client.on(Events.MessageCreate, onMessageCreate);
   client.on(Events.InteractionCreate, onInteractionCreate);
   client.on(Events.MessageReactionAdd, onReactionAdd);
   client.on(Events.MessageReactionRemove, onReactionRemove);
+  client.on(Events.GuildMemberRemove, onMemberRemove);
   client.on('error', onClientError);
 
   function start(token) {
+    startautoclose();
     if (externalClient) {
       getsettings()
         .then((s) => {
@@ -1863,7 +2318,10 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     client.off(Events.InteractionCreate, onInteractionCreate);
     client.off(Events.MessageReactionAdd, onReactionAdd);
     client.off(Events.MessageReactionRemove, onReactionRemove);
+    client.off(Events.GuildMemberRemove, onMemberRemove);
     client.off('error', onClientError);
+    clearInterval(autoclosetimer);
+    autoclosetimer = null;
     for (const t of scheduledCloses.values()) clearTimeout(t);
     scheduledCloses.clear();
     activetickets.clear();
@@ -1877,4 +2335,4 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   return { client, guildId, start, stop };
 }
 
-module.exports = { createModmailInstance, statusCommandJSON, NOTE_MAX_LENGTH };
+module.exports = { createModmailInstance, statusCommandJSON, NOTE_MAX_LENGTH, DURATION_LIMITS };
