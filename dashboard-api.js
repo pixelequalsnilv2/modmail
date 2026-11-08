@@ -2505,90 +2505,101 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
+  // one-time actions a customer has used up. licenselimits/{action}_{user|server}_{id}, never cleared.
+  const limitRefs = (action, scopes) => scopes.map(([scope, id]) => db.collection('licenselimits').doc(`${action}_${scope}_${id}`));
+
   // moves a license to another server. the terms allow one transfer per plan, so a second needs override.
+  // a customer moving their own license (customerId) also uses up that account's and both servers' transfer.
+  async function moveLicense(from, to, { override = false, customerId = null } = {}) {
+    if (!isSnowflake(from) || !isSnowflake(to)) throw httpError(400, 'enter a valid server id');
+    if (from === to) throw httpError(400, 'that is the same server');
+    if (isSupport(to)) throw httpError(400, 'that server cannot be used');
+
+    const fromRef = db.collection('whitelist').doc(from);
+    const toRef = db.collection('whitelist').doc(to);
+    const claims = customerId ? limitRefs('transfer', [['user', customerId], ['server', from], ['server', to]]) : [];
+    const [fromSnap, toSnap, ...claimed] = await db.getAll(fromRef, toRef, ...claims);
+    if (!fromSnap.exists) throw httpError(404, 'that server is not whitelisted');
+    if (toSnap.exists) throw httpError(409, 'the new server already has a license');
+    if (claimed.some((s) => s.exists)) throw httpError(409, 'this account or server has already used its transfer');
+
+    const lic = normalize(from, fromSnap.data());
+    const used = Number(lic.transfers) || 0;
+    if (used >= 1 && !override) throw httpError(409, 'this plan has already used its transfer');
+
+    const listed = await db.getAll(...[from, to, lic.ownerid || '0'].map((id) => db.collection('blacklist').doc(id)));
+    if (listed.some((s) => s.exists)) throw httpError(403, 'that server or owner is blacklisted');
+
+    // the bot leaves the old server's channels behind, so open tickets would be stranded
+    const open = await db.collection('tickets').where('guildid', '==', from).where('status', '==', 'open').count().get();
+    if (open.data().count > 0) throw httpError(409, `close the ${open.data().count} open ticket(s) on the old server first`);
+
+    let token;
+    try {
+      token = decryptToken(lic.tokenenc);
+    } catch {
+      throw httpError(500, 'the saved bot token could not be read');
+    }
+    let target;
+    try {
+      target = await discordAsBot(`/guilds/${to}`, token);
+    } catch {
+      throw httpError(400, 'invite the bot to the new server first');
+    }
+
+    // saved messages, titles and blocks move with the license. their ids start with the server id.
+    const ops = [];
+    const moved = [];
+    for (const name of ['messages', 'titles', 'blocks']) {
+      const snap = await db.collection(name).where('guildid', '==', from).get();
+      for (const d of snap.docs) {
+        const next = db.collection(name).doc(`${to}${d.id.slice(from.length)}`);
+        ops.push((b) => b.set(next, { ...d.data(), guildid: to }));
+        moved.push(d.ref);
+      }
+    }
+
+    // channel and role ids belong to the old server, so everything except those carries over
+    const settingsRef = db.collection('settings').doc(from);
+    const settingsSnap = await settingsRef.get();
+    if (settingsSnap.exists) {
+      const { modcategoryid, modroleid, modmaillogchannelid, imagelogchannelid, staffroles, ...kept } = settingsSnap.data();
+      ops.push((b) => b.set(db.collection('settings').doc(to), kept, { merge: true }));
+      moved.push(settingsRef);
+    }
+
+    // who was given access belongs to the old server, so a transfer starts clean
+    moved.push(db.collection('serverperms').doc(from));
+
+    // closed tickets follow so the license owner keeps their logs, but they stay hidden from the new server's staff
+    const closed = await db.collection('tickets').where('guildid', '==', from).where('status', '==', 'closed').get();
+    closed.docs.forEach((d) => ops.push((b) => b.update(d.ref, { guildid: to, transferredfrom: d.data().transferredfrom || from })));
+
+    await writeInChunks(ops);
+
+    // license last and in one step, so the bot can never run on both servers from one license
+    await db.runTransaction(async (tx) => {
+      const [src, dst] = [await tx.get(fromRef), await tx.get(toRef)];
+      if (!src.exists) throw httpError(404, 'that server is not whitelisted');
+      if (dst.exists) throw httpError(409, 'the new server already has a license');
+      if (claims.length && (await tx.getAll(...claims)).some((s) => s.exists)) throw httpError(409, 'this account or server has already used its transfer');
+      tx.set(toRef, { ...src.data(), guildid: to, transfers: used + 1, transferredfrom: from, updatedat: new Date() });
+      tx.delete(fromRef);
+      claims.forEach((ref) => tx.set(ref, { action: 'transfer', by: customerId, from, to, at: new Date() }));
+    });
+
+    await writeInChunks(moved.map((ref) => (b) => b.delete(ref)));
+    return { serverName: target.name, transfer: used + 1 };
+  }
+
   app.post('/api/admin/whitelist/:id/transfer', auth, adminOnly, async (req, res) => {
     const from = req.params.id;
     const to = String(req.body?.guildId ?? '').trim();
-    const bad = (msg) => res.status(400).json({ error: msg });
-    if (!isSnowflake(from) || !isSnowflake(to)) return bad('enter a valid server id');
-    if (from === to) return bad('that is the same server');
-    if (isSupport(to)) return bad('that server cannot be used');
-
     try {
-      const fromRef = db.collection('whitelist').doc(from);
-      const toRef = db.collection('whitelist').doc(to);
-      const [fromSnap, toSnap] = await db.getAll(fromRef, toRef);
-      if (!fromSnap.exists) return res.status(404).json({ error: 'that server is not whitelisted' });
-      if (toSnap.exists) return res.status(409).json({ error: 'the new server already has a license' });
-
-      const lic = normalize(from, fromSnap.data());
-      const used = Number(lic.transfers) || 0;
-      if (used >= 1 && req.body?.override !== true) return res.status(409).json({ error: 'this plan has already used its transfer' });
-
-      const listed = await db.getAll(...[from, to, lic.ownerid || '0'].map((id) => db.collection('blacklist').doc(id)));
-      if (listed.some((s) => s.exists)) return res.status(403).json({ error: 'that server or owner is blacklisted' });
-
-      // the bot leaves the old server's channels behind, so open tickets would be stranded
-      const open = await db.collection('tickets').where('guildid', '==', from).where('status', '==', 'open').count().get();
-      if (open.data().count > 0) return res.status(409).json({ error: `close the ${open.data().count} open ticket(s) on the old server first` });
-
-      let token;
-      try {
-        token = decryptToken(lic.tokenenc);
-      } catch {
-        return res.status(500).json({ error: 'the saved bot token could not be read' });
-      }
-      let target;
-      try {
-        target = await discordAsBot(`/guilds/${to}`, token);
-      } catch {
-        return bad('invite the bot to the new server first');
-      }
-
-      // saved messages, titles and blocks move with the license. their ids start with the server id.
-      const ops = [];
-      const moved = [];
-      for (const name of ['messages', 'titles', 'blocks']) {
-        const snap = await db.collection(name).where('guildid', '==', from).get();
-        for (const d of snap.docs) {
-          const next = db.collection(name).doc(`${to}${d.id.slice(from.length)}`);
-          ops.push((b) => b.set(next, { ...d.data(), guildid: to }));
-          moved.push(d.ref);
-        }
-      }
-
-      // channel and role ids belong to the old server, so everything except those carries over
-      const settingsRef = db.collection('settings').doc(from);
-      const settingsSnap = await settingsRef.get();
-      if (settingsSnap.exists) {
-        const { modcategoryid, modroleid, modmaillogchannelid, imagelogchannelid, staffroles, ...kept } = settingsSnap.data();
-        ops.push((b) => b.set(db.collection('settings').doc(to), kept, { merge: true }));
-        moved.push(settingsRef);
-      }
-
-      // who was given access belongs to the old server, so a transfer starts clean
-      moved.push(db.collection('serverperms').doc(from));
-
-      // closed tickets follow so the license owner keeps their logs, but they stay hidden from the new server's staff
-      const closed = await db.collection('tickets').where('guildid', '==', from).where('status', '==', 'closed').get();
-      closed.docs.forEach((d) => ops.push((b) => b.update(d.ref, { guildid: to, transferredfrom: d.data().transferredfrom || from })));
-
-      await writeInChunks(ops);
-
-      // license last and in one step, so the bot can never run on both servers from one license
-      await db.runTransaction(async (tx) => {
-        const [src, dst] = [await tx.get(fromRef), await tx.get(toRef)];
-        if (!src.exists) throw httpError(404, 'that server is not whitelisted');
-        if (dst.exists) throw httpError(409, 'the new server already has a license');
-        tx.set(toRef, { ...src.data(), guildid: to, transfers: used + 1, transferredfrom: from, updatedat: new Date() });
-        tx.delete(fromRef);
-      });
-
-      await writeInChunks(moved.map((ref) => (b) => b.delete(ref)));
-
-      audit(req, 'license transfer', `${from} to ${to} (transfer ${used + 1})`);
+      const { serverName, transfer } = await moveLicense(from, to, { override: req.body?.override === true });
+      audit(req, 'license transfer', `${from} to ${to} (transfer ${transfer})`);
       logAction(to, req, 'license transferred', `moved from server ${from}`);
-      res.json({ ok: true, serverName: target.name });
+      res.json({ ok: true, serverName });
     } catch (err) {
       if (err.status) return res.status(err.status).json({ error: err.message });
       console.error('[dashboard] transfer failed:', err.message);
@@ -3115,6 +3126,175 @@ function startDashboardApi({ db, running, support = null, port }) {
       res.status(500).json({ error: 'could not finish the setup' });
     }
   });
+
+  /* ---------------- license self service (misc tab) ---------------- */
+  // transfers, token changes and cancelling cannot be undone, so only the license owner gets them
+
+  function licenseOwnerOnly(req, res, next) {
+    if (isSupport(req.license.id)) return res.status(400).json({ error: 'not available for the main server' });
+    if (req.license.lic.ownerid !== req.discord.user.id) return res.status(403).json({ error: 'only the license owner can do that' });
+    next();
+  }
+
+  const selfServiceLimited = makeLimiter(5, 60 * 1000);
+  const selfServiceUsers = new Set();
+
+  // one change at a time for each license and each person, so a double click cannot spend a limit twice
+  async function withLicenseLock(req, res, failure, work) {
+    const { id } = req.license;
+    const userId = req.discord.user.id;
+    if (selfServiceLimited(userId)) return res.status(429).json({ error: 'too many attempts, wait a minute and try again' });
+    if (restarting.has(id) || selfServiceUsers.has(userId)) return res.status(409).json({ error: 'another change is still running, try again in a moment' });
+
+    restarting.add(id);
+    selfServiceUsers.add(userId);
+    try {
+      await work();
+    } catch (err) {
+      if (err.status) return res.status(err.status).json({ error: err.message });
+      console.error(`[dashboard] ${failure}:`, err.message);
+      res.status(500).json({ error: failure });
+    } finally {
+      restarting.delete(id);
+      selfServiceUsers.delete(userId);
+    }
+  }
+
+  async function waitOnline(id) {
+    for (let i = 0; i < 20; i += 1) {
+      if (clientFor(id)?.ws?.status === 0) return true;
+      await sleep(1000);
+    }
+    return false;
+  }
+
+  const limitScopes = (req) => [['user', req.discord.user.id], ['server', req.license.id]];
+
+  app.get('/api/servers/:id/license', auth, serverAccess, licenseOwnerOnly, async (req, res) => {
+    try {
+      const { lic } = req.license;
+      const [transfers, tokens] = await Promise.all([
+        db.getAll(...limitRefs('transfer', limitScopes(req))),
+        db.getAll(...limitRefs('token', limitScopes(req))),
+      ]);
+      res.json({
+        transferUsed: Number(lic.transfers) >= 1 || transfers.some((s) => s.exists),
+        tokenUsed: Number(lic.tokenchanges) >= 1 || tokens.some((s) => s.exists),
+      });
+    } catch (err) {
+      console.error('[dashboard] license limits failed:', err.message);
+      res.status(500).json({ error: 'could not load your license' });
+    }
+  });
+
+  app.post('/api/servers/:id/transfer', auth, serverAccess, licenseOwnerOnly, writable, (req, res) =>
+    withLicenseLock(req, res, 'could not transfer that license', async () => {
+      const from = req.license.id;
+      const to = String(req.body?.guildId ?? '').trim();
+      if (!isSnowflake(to)) throw httpError(400, 'enter a valid server id');
+
+      const target = req.discord.guilds.find((g) => g.id === to);
+      if (!target || !canManage(target)) throw httpError(403, 'you need administrator or manage server in the new server');
+
+      const { serverName, transfer } = await moveLicense(from, to, { customerId: req.discord.user.id });
+      audit(req, 'self-service transfer', `${from} to ${to} (transfer ${transfer})`);
+      logAction(to, req, 'license transferred', `moved from server ${from}`);
+
+      // the license loop in index.js stops the old bot and starts the new one
+      res.json({ ok: true, serverId: to, serverName, online: await waitOnline(to) });
+    })
+  );
+
+  app.post('/api/servers/:id/token', auth, serverAccess, licenseOwnerOnly, writable, (req, res) =>
+    withLicenseLock(req, res, 'could not change the bot token', async () => {
+      const { id, lic } = req.license;
+      const userId = req.discord.user.id;
+      const token = String(req.body?.token ?? '').trim();
+      if (!token) throw httpError(400, 'enter your new bot token');
+
+      const licRef = db.collection('whitelist').doc(id);
+      const claims = limitRefs('token', limitScopes(req));
+      const used = (s) => s.some((x) => x.exists);
+      const count = Number(lic.tokenchanges) || 0;
+      if (count >= 1 || used(await db.getAll(...claims))) throw httpError(409, 'your token change has already been used');
+
+      let current = null;
+      try {
+        current = decryptToken(lic.tokenenc);
+      } catch {
+        /* an unreadable token is exactly what a new one fixes */
+      }
+      if (current === token) throw httpError(400, 'that is already your bot token');
+
+      let me;
+      try {
+        me = await discordAsBot('/users/@me', token);
+      } catch {
+        throw httpError(400, 'that bot token is invalid');
+      }
+
+      const appInfo = await discordAsBot('/applications/@me', token).catch(() => null);
+      const flags = Number(appInfo?.flags || 0);
+      if (!(flags & INTENT_MESSAGE_CONTENT) || !(flags & INTENT_GUILD_MEMBERS)) {
+        throw httpError(400, 'turn on the message content and server members intents for your bot in the discord developer portal');
+      }
+
+      try {
+        await discordAsBot(`/guilds/${id}`, token);
+      } catch {
+        throw httpError(400, 'invite that bot to this server first');
+      }
+
+      const reuse = await db.collection('whitelist').where('botid', '==', me.id).limit(2).get();
+      if (reuse.docs.some((d) => d.id !== id)) throw httpError(409, 'that bot is already running for another server');
+
+      const tokenenc = encryptToken(token);
+
+      // marking the running bot first keeps the license loop from starting a second copy while this restarts it
+      const run = running.get(id);
+      const previous = run?.tokenenc;
+      if (run) run.tokenenc = tokenenc;
+      try {
+        await db.runTransaction(async (tx) => {
+          const snap = await tx.get(licRef);
+          if (!snap.exists) throw httpError(404, 'that server is not whitelisted');
+          if ((Number(snap.data().tokenchanges) || 0) >= 1 || used(await tx.getAll(...claims))) throw httpError(409, 'your token change has already been used');
+          tx.update(licRef, { tokenenc, botid: me.id, tokenchanges: count + 1, status: 'active', lasterror: null, updatedat: new Date() });
+          claims.forEach((ref) => tx.set(ref, { action: 'token', by: userId, server: id, at: new Date() }));
+        });
+      } catch (err) {
+        if (run) run.tokenenc = previous;
+        throw err;
+      }
+
+      audit(req, 'self-service token change', `${id} now runs bot ${me.id}`);
+      logAction(id, req, 'bot token changed');
+
+      const online = run ? (await restartBot(id, { ...lic, tokenenc, botid: me.id }, userId)).ok : await waitOnline(id);
+      res.json({ ok: true, online, botName: me.username });
+    })
+  );
+
+  // ends the license right away. settings and logs are left for the normal 30 day cleanup.
+  app.post('/api/servers/:id/cancel', auth, serverAccess, licenseOwnerOnly, writable, (req, res) =>
+    withLicenseLock(req, res, 'could not cancel that license', async () => {
+      if (req.body?.confirm !== 'cancel') throw httpError(400, 'type cancel to confirm');
+      const { id } = req.license;
+
+      await db.collection('whitelist').doc(id).delete();
+
+      const run = running.get(id);
+      if (run) {
+        running.delete(id);
+        await run.instance.stop().catch((e) => console.warn(`[dashboard] stop failed for ${id}: ${e.message}`));
+      }
+
+      console.log(`[dashboard] license for guild ${id} cancelled by ${req.discord.user.id}`);
+      audit(req, 'self-service cancel', `${id} cancelled by its owner`);
+      logAction(id, req, 'license cancelled');
+      res.json({ ok: true });
+    })
+  );
 
   // bad request bodies and anything unexpected end here, so no error details ever reach the visitor
   app.use((err, _req, res, next) => {
