@@ -538,7 +538,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     const dmSent = await sendreplytouser(targetuser, sender, text, attachmentUrl, settings.colors.mod, anonymous ? null : roleName, files);
     if (!dmSent) return null;
 
-    const mirrored = buildstandardembed(message.author, text, settings.colors.mod, anonymous ? `anonymous • ${roleName}` : roleName, attachmentUrl);
+    const mirrored = buildstandardembed(message.author, text, settings.colors.mod, anonymous ? 'anonymous' : roleName, attachmentUrl);
     // the source goes last, because deleting it can break the links its files are copied from
     const ticketMsg = await sendwithfiles(message.channel, { embeds: [mirrored] }, files);
     if (deleteSource) await message.delete().catch(() => null);
@@ -1546,7 +1546,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       const dmEmbed = data.anonymous
         ? buildstandardembed(anonsender(settings, message.guild), newText, settings.colors.mod)
         : buildstandardembed(message.author, newText, settings.colors.mod, roleName);
-      const ticketEmbed = buildstandardembed(message.author, newText, settings.colors.mod, data.anonymous ? `anonymous • ${roleName}` : roleName);
+      const ticketEmbed = buildstandardembed(message.author, newText, settings.colors.mod, data.anonymous ? 'anonymous' : roleName);
 
       const targetDM = await targetuser.createDM().catch(() => null);
       if (targetDM) {
@@ -1769,6 +1769,13 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   async function generatetranscript(channel, targetUser, messages, settings) {
     const defaultAvatar = 'https://cdn.discordapp.com/embed/avatars/0.png';
     const messageHistory = [];
+    // a record is only saved once a message has crossed between the user and staff. if this cannot be read, no labels are saved.
+    const delivered = await db
+      .collection('messagerecord')
+      .where('channelid', '==', channel.id)
+      .get()
+      .then((snap) => new Set(snap.docs.map((d) => d.id)))
+      .catch(() => null);
 
     for (const msg of messages) {
       if (isnotemessage(msg, settings.prefix, client.user.id)) continue;
@@ -1829,6 +1836,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         avatarURL,
         isBot,
         isInternal,
+        route: delivered ? (delivered.has(msg.id) ? 'external' : 'internal') : null,
         timestamp: msg.createdAt,
         content: combinedContent.trim(),
         attachments,
@@ -1886,7 +1894,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       const avatar = escapeTranscript(msg.avatarURL || 'https://cdn.discordapp.com/embed/avatars/0.png');
       const timestamp = msg.timestamp ? new Date(msg.timestamp).toLocaleString() : 'unknown';
 
-      mdxContent += `<DiscordMessage author="${authorName}" avatar="${avatar}" bot={${Boolean(msg.isBot)}} internal={${Boolean(msg.isInternal)}} timestamp="${timestamp}">\n`;
+      mdxContent += `<DiscordMessage author="${authorName}" avatar="${avatar}" bot={${Boolean(msg.isBot)}} internal={${Boolean(msg.isInternal)}}${msg.route ? ` route="${msg.route}"` : ''} timestamp="${timestamp}">\n`;
       if (msg.content) mdxContent += `  ${cleanDiscordText(msg.content).toLowerCase()}\n`;
       for (const att of msg.attachments || []) {
         mdxContent += `  <div className="mt-2"><img src="${escapeTranscript(att)}" alt="attachment" className="max-w-[200px] max-h-[200px] rounded-lg object-contain bg-[#111214]" /></div>\n`;
