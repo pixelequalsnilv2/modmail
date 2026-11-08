@@ -3128,11 +3128,20 @@ function startDashboardApi({ db, running, support = null, port }) {
   });
 
   /* ---------------- license self service (misc tab) ---------------- */
-  // transfers, token changes and cancelling cannot be undone, so only the license owner gets them
+  // transfers and token changes are for whoever runs the server. cancelling ends the license, so only its owner can.
 
   function licenseOwnerOnly(req, res, next) {
     if (isSupport(req.license.id)) return res.status(400).json({ error: 'not available for the main server' });
     if (req.license.lic.ownerid !== req.discord.user.id) return res.status(403).json({ error: 'only the license owner can do that' });
+    next();
+  }
+
+  // not for staff who were only given bot access on the permissions page
+  function licenseManagerOnly(req, res, next) {
+    if (isSupport(req.license.id)) return res.status(400).json({ error: 'not available for the main server' });
+    const { user, guilds } = req.discord;
+    const guild = guilds.find((g) => g.id === req.license.id);
+    if (req.license.lic.ownerid !== user.id && !(guild && canManage(guild))) return res.status(403).json({ error: 'you need manage server on this server to do that' });
     next();
   }
 
@@ -3170,7 +3179,7 @@ function startDashboardApi({ db, running, support = null, port }) {
 
   const limitScopes = (req) => [['user', req.discord.user.id], ['server', req.license.id]];
 
-  app.get('/api/servers/:id/license', auth, serverAccess, licenseOwnerOnly, async (req, res) => {
+  app.get('/api/servers/:id/license', auth, serverAccess, licenseManagerOnly, async (req, res) => {
     try {
       const { lic } = req.license;
       const [transfers, tokens] = await Promise.all([
@@ -3187,7 +3196,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
-  app.post('/api/servers/:id/transfer', auth, serverAccess, licenseOwnerOnly, writable, (req, res) =>
+  app.post('/api/servers/:id/transfer', auth, serverAccess, licenseManagerOnly, writable, (req, res) =>
     withLicenseLock(req, res, 'could not transfer that license', async () => {
       const from = req.license.id;
       const to = String(req.body?.guildId ?? '').trim();
@@ -3205,7 +3214,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     })
   );
 
-  app.post('/api/servers/:id/token', auth, serverAccess, licenseOwnerOnly, writable, (req, res) =>
+  app.post('/api/servers/:id/token', auth, serverAccess, licenseManagerOnly, writable, (req, res) =>
     withLicenseLock(req, res, 'could not change the bot token', async () => {
       const { id, lic } = req.license;
       const userId = req.discord.user.id;
