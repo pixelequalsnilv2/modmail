@@ -50,7 +50,6 @@ const DEFAULTS = {
   confirmticket: 'off',
   confirmmessage: 'you are about to open a ticket with the staff team. do you want to continue?',
   autoclose: 0,
-  aisummary: 'off',
   confirmemoji: '\u2705',
   notsentemoji: '\u274c',
   modcategoryid: '',
@@ -88,7 +87,6 @@ const SETTINGS_FIELDS = {
   confirmticket: { type: 'enum', values: ['on', 'off'] },
   confirmmessage: { type: 'text', max: 2000, allowSpaces: true },
   autoclose: { type: 'seconds' },
-  aisummary: { type: 'enum', values: ['on', 'off'] },
   confirmemoji: { type: 'emoji', max: 64 },
   notsentemoji: { type: 'emoji', max: 64 },
   modcategoryid: { type: 'id' },
@@ -514,8 +512,6 @@ function startDashboardApi({ db, running, support = null, port }) {
         const n = data.colors?.[k];
         out.colors[k] = colorToHex(typeof n === 'number' ? n : DEFAULTS.colors[k]);
       });
-      // read only: whether this bot has an ai provider set up, so the form can explain a disabled switch
-      out.aiavailable = ai.configured();
       // read only: the allowed range for each duration, in seconds
       out.durationlimits = DURATION_LIMITS;
       res.json(out);
@@ -1107,6 +1103,62 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] log read failed:', err.message);
       res.status(500).json({ error: 'could not load the transcript' });
+    }
+  });
+
+  /* ---------------- log summaries (only made from the summarize button on a log) ---------------- */
+
+  const SUMMARY_MAX_LINES = 400;
+  const LOG_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', '#123': '{', '#125': '}', '#96': '`' };
+  const decodeLog = (text) => text.replace(/&(amp|lt|gt|quot|#123|#125|#96);/g, (_, name) => LOG_ENTITIES[name]);
+
+  // turns a saved transcript into "who: text" lines. the newest lines are kept when a ticket is very long.
+  function summaryLines(raw) {
+    const source = String(raw).replace(/\r\n/g, '\n');
+    const headers = [...source.matchAll(/<DiscordMessage\b([^\n]*)>[ \t]*\n?/gi)];
+    const lines = headers.map((header, i) => {
+      const end = headers[i + 1]?.index ?? source.length;
+      const body = source.slice(header.index + header[0].length, end).replace(/<\/DiscordMessage>\s*$/i, '');
+      const text = decodeLog(body.replace(/[ \t]*<div className="mt-2"><img [^\n]*\n?/g, ''))
+        .replace(/<a?:\w+:\d+>/g, '')
+        .trim();
+      const who = decodeLog(header[1].match(/\bauthor="(.*?)"(?=\s+\w+=)/)?.[1] || 'user');
+      const attachment = body.includes('<img ') ? ' [attachment]' : '';
+      return text || attachment ? `${who}: ${text}${attachment}` : null;
+    });
+    return lines.filter(Boolean).slice(-SUMMARY_MAX_LINES);
+  }
+
+  app.post('/api/tickets/:ticketId/summary', auth, async (req, res) => {
+    const ticketId = req.params.ticketId;
+    if (!isSnowflake(ticketId)) return res.status(400).json({ error: 'invalid ticket id' });
+    try {
+      const access = await ticketAccess(req, ticketId);
+      if (access.status !== 200) return res.status(access.status).json({ error: access.error });
+      if (access.licenseStatus === 'expired' || access.licenseStatus === 'blacklisted') {
+        return res.status(403).json({ error: `locked while the license is ${access.licenseStatus}` });
+      }
+
+      // a closed log never changes, so one summary is enough and later clicks cost nothing
+      const ref = db.collection('tickets').doc(ticketId);
+      const saved = (await ref.get()).data()?.logsummary;
+      if (saved) return res.json({ summary: saved });
+
+      const log = await readLogFor(req, ticketId);
+      if (log.status !== 200) return res.status(log.status).json({ error: log.error });
+      const lines = summaryLines(log.content);
+      if (lines.length === 0) return res.status(400).json({ error: 'there is nothing to summarize in this log' });
+
+      const summary = await ai.summarize(access.guildId, lines.join('\n'));
+      await ref.update({ logsummary: summary });
+      res.json({ summary });
+    } catch (err) {
+      if (err instanceof ai.SummaryError) {
+        if (err.log) console.error('[dashboard] summary failed:', err.message);
+        return res.status(503).json({ error: err.message });
+      }
+      console.error('[dashboard] summary failed:', err.message);
+      res.status(500).json({ error: 'could not make the summary' });
     }
   });
 

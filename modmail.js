@@ -16,7 +16,6 @@ const {
 } = require('discord.js');
 const { Octokit } = require('@octokit/rest');
 const { FieldValue } = require('firebase-admin/firestore');
-const ai = require('./ai');
 
 // durations are stored in seconds; 0 means the check is off. [min, max] when turned on.
 // the dashboard api checks against the same table.
@@ -76,7 +75,6 @@ const defaultsettings = {
   confirmticket: 'off',
   confirmmessage: 'you are about to open a ticket with the staff team. do you want to continue?',
   autoclose: 0, // seconds with no user message or staff reply before a ticket closes itself
-  aisummary: 'off', // sends ticket text to the ai provider, so each server opts in
   blockmessage: 'you are currently blocked from using modmail.',
   subscribemessage: 'you have **subscribed to** notifications for this ticket.',
   unsubscribemessage: 'you have **unsubscribed from** notifications for this ticket.',
@@ -177,18 +175,56 @@ function buildconfigembed(titleText, descriptionText, colorHex, footerText = nul
   return embed;
 }
 
+const isimage = (a) => a.contentType?.startsWith('image/') || /\.(png|jpe?g|gif|webp)$/i.test(a.name || a.url.split('?')[0]);
+
+// an embed can only show one image and cannot play video, so everything else travels as files beside it
+function splitattachments(message) {
+  const all = [...message.attachments.values()];
+  const image = all.find(isimage) ?? null;
+  return {
+    imageUrl: image?.url ?? null,
+    files: all.filter((a) => a !== image).map((a) => ({ url: a.url, name: a.name, size: a.size })),
+  };
+}
+
+// the most a bot may upload here, in bytes. boost level 2 and 3 servers allow more than dms and other servers.
+function uploadlimit(target) {
+  const tier = target.guild?.premiumTier ?? 0;
+  return (tier === 3 ? 100 : tier === 2 ? 50 : 10) * 1024 * 1024;
+}
+
+// re-uploads files so they play inline. what cannot be uploaded goes as a link instead, so nothing is lost.
+async function sendwithfiles(target, payload, files = []) {
+  const limit = uploadlimit(target);
+  const upload = files.filter((f) => f.size <= limit);
+  const withlinks = (list) => {
+    const content = [payload.content, ...list.map((f) => f.url)].filter(Boolean).join('\n').slice(0, 2000);
+    return { ...payload, content: content || undefined };
+  };
+  if (!upload.length) return target.send(withlinks(files));
+  try {
+    return await target.send({
+      ...withlinks(files.filter((f) => f.size > limit)),
+      files: upload.map((f) => ({ attachment: f.url, name: f.name })),
+    });
+  } catch {
+    return target.send(withlinks(files));
+  }
+}
+
 async function extractmessagecontent(message, stripCommand = false) {
   let content = message.content || '';
   if (stripCommand) content = content.replace(/^\S+\s*/, '');
 
-  let imageUrl = message.attachments.first() ? message.attachments.first().url : null;
+  const parts = splitattachments(message);
+  let imageUrl = parts.imageUrl;
 
   if (message.reference && message.reference.messageId) {
     try {
       const ref = await message.channel.messages.fetch(message.reference.messageId).catch(() => null);
       if (ref) {
         const refContent = ref.content || '';
-        const refImage = ref.attachments.first() ? ref.attachments.first().url : null;
+        const refImage = splitattachments(ref).imageUrl;
         if (refContent || refImage) {
           const forwardSection = `\n\n> **forwarded message:**\n> ${refContent.split('\n').join('\n> ')}`;
           content = content ? `${content}${forwardSection}` : forwardSection.trim();
@@ -197,7 +233,7 @@ async function extractmessagecontent(message, stripCommand = false) {
       }
     } catch {}
   }
-  return { content, imageUrl };
+  return { content, imageUrl, files: parts.files };
 }
 
 // stats/public_metrics is one doc shared by every server, so it holds totals across all of them.
@@ -280,7 +316,6 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   const closing = new Set(); // tickets in their last 5 seconds, so a second close does not run again
   const lastdm = new Map(); // userId -> { at, warned } for the message cooldown
   const pendingtickets = new Map(); // userId -> { messages, at, prompted } waiting for "open ticket?"
-  const summaryat = new Map(); // channelId -> last ?summary time
   const PENDING_MS = 5 * 60 * 1000;
   let autoclosetimer = null;
   let stopped = false;
@@ -488,17 +523,16 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
   // sends a staff message to the user and mirrors it in the ticket. the mirror always shows the real sender,
   // so staff can see who wrote an anonymous reply. returns the dm, or null when it could not be delivered.
-  async function sendstaffmessage(message, targetuser, member, settings, text, attachmentUrl, { anonymous, deleteSource }) {
+  async function sendstaffmessage(message, targetuser, member, settings, text, attachmentUrl, { anonymous, deleteSource, files = [] }) {
     const roleName = gethighestpermissionrole(member);
     const sender = anonymous ? anonsender(settings, message.guild) : message.author;
-    const dmSent = await sendreplytouser(targetuser, sender, text, attachmentUrl, settings.colors.mod, anonymous ? null : roleName);
+    const dmSent = await sendreplytouser(targetuser, sender, text, attachmentUrl, settings.colors.mod, anonymous ? null : roleName, files);
     if (!dmSent) return null;
 
     const mirrored = buildstandardembed(message.author, text, settings.colors.mod, anonymous ? `anonymous • ${roleName}` : roleName, attachmentUrl);
-    const [, ticketMsg] = await Promise.all([
-      deleteSource ? message.delete().catch(() => null) : null,
-      message.channel.send({ embeds: [mirrored] }),
-    ]);
+    // the source goes last, because deleting it can break the links its files are copied from
+    const ticketMsg = await sendwithfiles(message.channel, { embeds: [mirrored] }, files);
+    if (deleteSource) await message.delete().catch(() => null);
     await Promise.all([
       recordMessageMapping(ticketMsg.id, dmSent.id, targetuser.id, message.channel.id, anonymous),
       recordstaffreply(message.channel.id, message.author.id),
@@ -572,9 +606,9 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     return finish(`thank you! you rated this ticket **${score}/5**.`);
   }
 
-  async function sendreplytouser(targetuser, moderator, text, attachmentUrl, colorHex, footerText) {
+  async function sendreplytouser(targetuser, moderator, text, attachmentUrl, colorHex, footerText, files = []) {
     const embed = buildstandardembed(moderator, text, colorHex, footerText, attachmentUrl);
-    return await targetuser.send({ embeds: [embed] }).catch(() => null);
+    return await sendwithfiles(targetuser, { embeds: [embed] }, files).catch(() => null);
   }
 
   async function handleimagelogging(message, settings) {
@@ -736,9 +770,9 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
     // start the subscriber lookup now so it runs while the message content is read. a failed read just means no pings.
     const ticketDocRead = db.collection('tickets').doc(modchannel.id).get().catch(() => null);
-    const { content: finalContent, imageUrl: finalImageUrl } = await extractmessagecontent(message);
+    const { content: finalContent, imageUrl: finalImageUrl, files: finalFiles } = await extractmessagecontent(message);
 
-    if (!finalContent && !finalImageUrl) {
+    if (!finalContent && !finalImageUrl && finalFiles.length === 0) {
       if (settings.notsentemoji) await message.react(settings.notsentemoji).catch(() => null);
       const warn = buildstandardembed(
         client.user,
@@ -761,10 +795,11 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       const subscribers = ticketDoc?.exists ? ticketDoc.data().subscribers || [] : [];
       const pingContent = subscribers.map((id) => `<@${id}>`).join(' ');
 
-      const ticketMsg = await modchannel.send({
-        content: pingContent.length > 0 ? pingContent : undefined,
-        embeds: [userEmbed],
-      });
+      const ticketMsg = await sendwithfiles(
+        modchannel,
+        { content: pingContent.length > 0 ? pingContent : undefined, embeds: [userEmbed] },
+        finalFiles
+      );
 
       // the message is delivered at this point, so these run together and a failed save is logged, not shown to the user
       await Promise.all([
@@ -974,27 +1009,19 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         return true;
       }
 
-      if (sub === 'confirm' || sub === 'aisummary') {
-        const key = sub === 'confirm' ? 'confirmticket' : 'aisummary';
+      if (sub === 'confirm') {
         const choice = { on: 'on', enable: 'on', off: 'off', disable: 'off' }[args[1]?.toLowerCase()];
         if (!choice) {
-          await usage('config error', `${sub} is **${settings[key] === 'on' ? 'on' : 'off'}**.\nusage: \`${p}config ${sub} <on|off>\``);
+          await usage('config error', `confirm is **${settings.confirmticket === 'on' ? 'on' : 'off'}**.\nusage: \`${p}config confirm <on|off>\``);
           return true;
         }
-        if (key === 'aisummary' && choice === 'on' && !ai.configured()) {
-          await usage('config error', 'ai summaries are not set up on this bot yet, so they cannot be turned on.');
-          return true;
-        }
-        await savesettings({ [key]: choice });
-        const text =
-          key === 'confirmticket'
-            ? choice === 'on'
-              ? `users are asked to confirm before a ticket opens. change the question with \`${p}config response confirm <message>\`.`
-              : 'tickets open as soon as a user sends a message.'
-            : choice === 'on'
-              ? `ai summaries **on**. use \`${p}summary\` in a ticket, and closed tickets get a summary in the log channel. ticket messages are sent to the ai provider to make them.`
-              : 'ai summaries **off**.';
-        await usage('configuration updated', text);
+        await savesettings({ confirmticket: choice });
+        await usage(
+          'configuration updated',
+          choice === 'on'
+            ? `users are asked to confirm before a ticket opens. change the question with \`${p}config response confirm <message>\`.`
+            : 'tickets open as soon as a user sends a message.'
+        );
         return true;
       }
 
@@ -1087,7 +1114,6 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           `• \`${p}config requiredrole <&role|role_id|clear>\`\n` +
           `• \`${p}config confirm <on|off>\` (ask before a ticket opens)\n` +
           `• \`${p}config autoclose <time|off>\`\n` +
-          `• \`${p}config aisummary <on|off>\`\n` +
           `• \`${p}config imagelog <#channel>\`\n` +
           `• \`${p}config modmaillog <#channel>\`\n` +
           `• \`${p}status <online|idle|dnd> <text>\` (or \`/status\`)`
@@ -1371,72 +1397,6 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     });
   }
 
-  const SUMMARY_MAX_LINES = 400;
-
-  // turns ticket channel messages into "who: text" lines for the ai. relayed user messages carry a
-  // "message id:" footer; mirrored staff replies carry the staff member as the embed author.
-  // bot notices (no author, or the bot itself) and commands are left out; staff notes are kept.
-  function summaryinput(messages, targetUser, prefix) {
-    const botName = (client.user.tag || client.user.username).toLowerCase();
-    const prefixes = [prefix, ';'].filter(Boolean);
-    const lines = [];
-
-    for (const msg of messages) {
-      let who = null;
-      let text = '';
-      if (msg.author.bot) {
-        if (msg.author.id !== client.user.id) continue;
-        const embed = msg.embeds[0];
-        const name = embed?.author?.name;
-        if (!name || name === botName) continue;
-        if (embed.footer?.text?.startsWith('user id:')) continue; // the "ticket created" card about the user
-        who = embed.footer?.text?.startsWith('message id:') ? 'user' : `staff (${name})`;
-        text = embed.description || '';
-      } else if (msg.author.id === targetUser.id) {
-        who = 'user';
-        text = msg.content || '';
-      } else {
-        const content = msg.content || '';
-        const used = prefixes.find((pre) => content.startsWith(pre));
-        if (used) {
-          const note = content.slice(used.length).match(/^\s*note\s+([\s\S]+)/i);
-          if (!note) continue;
-          who = `staff note (${msg.author.username})`;
-          text = note[1];
-        } else {
-          who = `staff chat (${msg.author.username})`;
-          text = content;
-        }
-      }
-      const attachment = msg.attachments?.size ? ' [attachment]' : '';
-      text = text.trim();
-      if (!text && !attachment) continue;
-      lines.push(`${who}: ${text}${attachment}`);
-    }
-
-    if (!lines.length) return null;
-    const total = lines.length;
-    const kept = lines.slice(-SUMMARY_MAX_LINES);
-    return { text: kept.join('\n'), total, kept: kept.length };
-  }
-
-  function summaryembed(summary, input, settings) {
-    const scope = input.kept < input.total ? `last ${input.kept} of ${input.total} messages • ` : '';
-    return buildconfigembed('ticket summary', summary.slice(0, 4000), settings.colors.alert, `${scope}ai summary, check before relying on it`);
-  }
-
-  async function postclosesummary(logMessage, ticketId, messages, targetUser, settings) {
-    try {
-      const input = summaryinput(messages, targetUser, settings.prefix);
-      if (!input) return;
-      const summary = await ai.summarize(guildId, input.text);
-      await logMessage.reply({ embeds: [summaryembed(summary, input, settings)], allowedMentions: { parse: [] } }).catch(() => null);
-      await db.collection('tickets').doc(ticketId).update({ summary: summary.slice(0, 4000), summaryat: new Date() }).catch(() => null);
-    } catch (err) {
-      if (!(err instanceof ai.SummaryError) || err.log) console.error(`[${guildId}] [ai] close summary failed:`, err.message);
-    }
-  }
-
   // closes tickets that have had no user message or staff reply for the server's autoclose time
   async function autoclosesweep() {
     if (stopped) return;
@@ -1491,26 +1451,6 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         at: new Date(),
       });
       return usage('note saved', `run \`${p}notes\` to see the notes on this ticket.`);
-    }
-
-    if (command === 'summary') {
-      if (!ai.configured()) return usage('summary', 'ai summaries are not set up on this bot.');
-      if (settings.aisummary !== 'on') return usage('summary', `ai summaries are off. an admin can turn them on with \`${p}config aisummary on\`.`);
-      const last = summaryat.get(message.channel.id) || 0;
-      if (Date.now() - last < 30000) return usage('summary', 'a summary was just made for this ticket. try again in a few seconds.');
-      summaryat.set(message.channel.id, Date.now());
-      if (summaryat.size > 5000) summaryat.clear();
-
-      await message.channel.sendTyping().catch(() => null);
-      const messages = await fetchallmessages(message.channel);
-      const input = summaryinput(messages, targetuser, settings.prefix);
-      if (!input) return usage('summary', 'there is nothing to summarize in this ticket yet.');
-      try {
-        const summary = await ai.summarize(guildId, input.text);
-        return message.reply({ embeds: [summaryembed(summary, input, settings)] });
-      } catch (err) {
-        return usage('summary error', err instanceof ai.SummaryError ? err.message : 'the summary could not be made.');
-      }
     }
 
     if (command === 'notes') {
@@ -1647,15 +1587,15 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         });
       }
 
-      const { content: replytext, imageUrl: attachmentUrl } = await extractmessagecontent(message, true);
-      if (!replytext && !attachmentUrl) {
+      const { content: replytext, imageUrl: attachmentUrl, files } = await extractmessagecontent(message, true);
+      if (!replytext && !attachmentUrl && files.length === 0) {
         return message.reply({
           embeds: [buildstandardembed(message.author, 'please provide a message or attachment to send.', settings.colors.alert)],
         });
       }
 
       const anonymous = anonreply || settings.anonymous === 'on';
-      const dmSent = await sendstaffmessage(message, targetuser, member, settings, replytext, attachmentUrl, { anonymous, deleteSource: true });
+      const dmSent = await sendstaffmessage(message, targetuser, member, settings, replytext, attachmentUrl, { anonymous, deleteSource: true, files });
       if (!dmSent) {
         return message.reply({
           embeds: [buildstandardembed(message.author, 'warning: message could not be delivered to the user (dms may be closed).', settings.colors.alert)],
@@ -1746,11 +1686,11 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     }
 
     textContent = textContent.trim();
-    const attachmentUrl = message.attachments.first() ? message.attachments.first().url : null;
+    const { imageUrl: attachmentUrl, files } = splitattachments(message);
 
-    if (textContent.length > 0 || attachmentUrl) {
+    if (textContent.length > 0 || attachmentUrl || files.length > 0) {
       const anonymous = forceanonymous || settings.anonymous === 'on';
-      const dmSent = await sendstaffmessage(message, targetuser, member, settings, textContent, attachmentUrl, { anonymous, deleteSource: false });
+      const dmSent = await sendstaffmessage(message, targetuser, member, settings, textContent, attachmentUrl, { anonymous, deleteSource: false, files });
       if (!dmSent) {
         if (settings.notsentemoji) await message.react(settings.notsentemoji).catch(() => null);
         await message.channel.send({
@@ -2032,8 +1972,6 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           .send({ embeds: [buildconfigembed('', desc, settings.colors.alert)] })
           .catch(() => null);
         if (sent) logMessageUrl = sent.url;
-        // runs in the background on the messages already fetched, so it never holds up the close
-        if (sent && settings.aisummary === 'on' && ai.configured()) postclosesummary(sent, channel.id, messages, targetUser, settings);
       }
     }
 
