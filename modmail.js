@@ -279,6 +279,14 @@ async function fetchallmessages(channel) {
   return all.reverse();
 }
 
+// the first thing the user wrote in a ticket. the bot reposts every user message as an embed with a
+// "message id: ..." footer, and nothing else in a ticket channel has one.
+function firstusertext(messages, botId) {
+  const relayed = messages.find((m) => m.author.id === botId && m.embeds[0]?.footer?.text?.startsWith('message id:'));
+  if (!relayed) return 'no initial message found';
+  return (relayed.embeds[0].description || '').replace(/\u200B/g, '').trim() || 'attachment/embed content';
+}
+
 // staff notes live at tickets/{ticketId}/notes/{auto id}: { text, authorid, authorname, at }.
 // they stay in firestore after the ticket closes, so the dashboard can still read them.
 const NOTE_MAX_LENGTH = 1000;
@@ -1953,11 +1961,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     closing.add(channel.id);
     activetickets.delete(targetUser.id);
 
-    let firstMessageContent = 'no initial message found';
-    const userMsg = messages.find((m) => m.author.id === targetUser.id || (m.embeds.length > 0 && !m.author.bot));
-    if (userMsg) {
-      firstMessageContent = userMsg.content || userMsg.embeds[0]?.description || 'attachment/embed content';
-    }
+    let firstMessageContent = firstusertext(messages, client.user.id);
     if (firstMessageContent.length > 60) firstMessageContent = firstMessageContent.substring(0, 57) + '...';
 
     let logMessageUrl = null;
