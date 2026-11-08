@@ -1973,10 +1973,13 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           : `\`${channel.id}\``;
         const desc =
           `**${targetUser.tag.toLowerCase()}** (\`${targetUser.id}\`)\n` +
-          `${idText}: ${firstMessageContent}\n` +
-          `thread closed by ${moderator.tag.toLowerCase()} (${moderator.id}) • ${new Date().toUTCString()}`;
+          `${idText}: ${firstMessageContent}`;
+        const closeEmbed = buildconfigembed('', desc, settings.colors.alert).setFooter({
+          text: `thread closed by ${moderator.tag.toLowerCase()} (${moderator.id})`,
+          iconURL: moderator.displayAvatarURL(),
+        });
         const sent = await logChannel
-          .send({ embeds: [buildconfigembed('', desc, settings.colors.alert)] })
+          .send({ embeds: [closeEmbed] })
           .catch(() => null);
         if (sent) logMessageUrl = sent.url;
       }
