@@ -26,6 +26,10 @@ const MANAGE_GUILD = 0x20n;
 // note: /whitelist and /extend reject values above 1e11, so use 4102444800 for lifetime.
 const LIFETIME_THRESHOLD = 4102444800;
 
+// the bot is off and the dashboard is read only
+const LOCKED_STATUSES = new Set(['expired', 'blacklisted', 'disputed']);
+const DISPUTE_ERROR = 'this license was cancelled because of a payment dispute. contact the developer immediately';
+
 const DISCORD_CACHE_MS = 60 * 1000;
 // mirrors defaultsettings in modmail.js so the form shows what the bot really uses
 const DEFAULTS = {
@@ -306,6 +310,8 @@ function startDashboardApi({ db, running, support = null, port }) {
     let status = 'active';
     if (blacklist.has(id) || (lic.ownerid && blacklist.has(lic.ownerid)) || lic.status === 'blacklisted') {
       status = 'blacklisted';
+    } else if (lic.disputed) {
+      status = 'disputed';
     } else if (!lifetime && expiresat <= now) {
       status = 'expired';
     } else if (lic.status === 'error') {
@@ -556,7 +562,7 @@ function startDashboardApi({ db, running, support = null, port }) {
 
   app.put('/api/servers/:id/settings', auth, serverAccess, needs('settings'), async (req, res) => {
     const { status } = req.license.view;
-    if (status === 'expired' || status === 'blacklisted') {
+    if (LOCKED_STATUSES.has(status)) {
       return res.status(403).json({ error: `settings are locked while the license is ${status}` });
     }
 
@@ -1183,7 +1189,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     try {
       const access = await ticketAccess(req, ticketId);
       if (access.status !== 200) return res.status(access.status).json({ error: access.error });
-      if (access.licenseStatus === 'expired' || access.licenseStatus === 'blacklisted') {
+      if (LOCKED_STATUSES.has(access.licenseStatus)) {
         return res.status(403).json({ error: `locked while the license is ${access.licenseStatus}` });
       }
 
@@ -1256,7 +1262,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     try {
       const access = await ticketAccess(req, ticketId, ['notes']);
       if (access.status !== 200) return res.status(access.status).json({ error: access.error });
-      if (access.licenseStatus === 'expired' || access.licenseStatus === 'blacklisted') {
+      if (LOCKED_STATUSES.has(access.licenseStatus)) {
         return res.status(403).json({ error: `locked while the license is ${access.licenseStatus}` });
       }
 
@@ -1283,7 +1289,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       res.status(access.status).json({ error: access.error });
       return null;
     }
-    if (access.licenseStatus === 'expired' || access.licenseStatus === 'blacklisted') {
+    if (LOCKED_STATUSES.has(access.licenseStatus)) {
       res.status(403).json({ error: `locked while the license is ${access.licenseStatus}` });
       return null;
     }
@@ -1375,7 +1381,7 @@ function startDashboardApi({ db, running, support = null, port }) {
   // blocks writes while a license is expired or blacklisted, same as settings
   function writable(req, res, next) {
     const { status } = req.license.view;
-    if (status === 'expired' || status === 'blacklisted') {
+    if (LOCKED_STATUSES.has(status)) {
       return res.status(403).json({ error: `locked while the license is ${status}` });
     }
     next();
@@ -1933,7 +1939,7 @@ function startDashboardApi({ db, running, support = null, port }) {
 
         let state;
         if (restarting.has(id)) state = 'restarting';
-        else if (view.status === 'expired' || view.status === 'blacklisted') state = 'stopped';
+        else if (LOCKED_STATUSES.has(view.status)) state = 'stopped';
         else if (!run) state = 'down';
         else if (!connected || (ping !== null && ping > 800)) state = 'degraded';
         else state = 'operational';
@@ -1952,6 +1958,7 @@ function startDashboardApi({ db, running, support = null, port }) {
           startedat: client?.readyAt ? Math.floor(client.readyAt.getTime() / 1000) : null,
           botTag: client?.user?.tag ?? null,
           lasterror: lic.lasterror || null,
+          notice: view.status === 'disputed' ? DISPUTE_ERROR : null,
           events: eventsByGuild[i].map((e) => ({
             type: e.type,
             at: e.at,
@@ -2122,6 +2129,7 @@ function startDashboardApi({ db, running, support = null, port }) {
           tx.get(db.collection('blacklist').doc(lic.ownerid || '0')),
         ]);
         if (bg.exists || bo.exists || lic.status === 'blacklisted') throw httpError(403, 'this server is blacklisted');
+        if (lic.disputed) throw httpError(403, DISPUTE_ERROR);
 
         const current = Number(lic.expiresat) || 0;
         if (lic.lifetime === true || current >= LIFETIME_THRESHOLD) {
@@ -3147,14 +3155,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       logAction(serverId, req, 'setup', `modmail set up for ${Math.round(key.duration / 86400)} day(s)`);
 
       // creating the license makes the license loop in index.js start the bot, so wait for it to connect
-      let online = false;
-      for (let i = 0; i < 20; i += 1) {
-        if (clientFor(serverId)?.ws?.status === 0) {
-          online = true;
-          break;
-        }
-        await sleep(1000);
-      }
+      const online = await waitOnline(serverId, 35);
       const saved = (await licRef.get()).data() || {};
       res.json({
         ok: true,
@@ -3213,8 +3214,8 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   }
 
-  async function waitOnline(id) {
-    for (let i = 0; i < 20; i += 1) {
+  async function waitOnline(id, seconds = 20) {
+    for (let i = 0; i < seconds; i += 1) {
       if (clientFor(id)?.ws?.status === 0) return true;
       await sleep(1000);
     }
@@ -3469,6 +3470,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       const lic = normalize(serverId, licSnap.data());
       const guild = guilds.find((g) => g.id === serverId);
       if (lic.ownerid !== user.id && !(guild && canManage(guild))) throw httpError(403, 'you do not manage this server');
+      if (lic.disputed) throw httpError(403, DISPUTE_ERROR);
       if (lic.lifetime === true || Number(lic.expiresat) >= LIFETIME_THRESHOLD) throw httpError(400, 'this server already has a lifetime license');
       const [bg, bo] = await db.getAll(db.collection('blacklist').doc(serverId), db.collection('blacklist').doc(lic.ownerid || '0'));
       if (bg.exists || bo.exists || lic.status === 'blacklisted') throw httpError(403, 'this server is blacklisted');
@@ -3514,6 +3516,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     const licSnap = await tx.get(licRef);
     if (!licSnap.exists) throw httpError(409, 'this server no longer has a license');
     const lic = normalize(p.guildid, licSnap.data());
+    if (lic.disputed) throw httpError(409, DISPUTE_ERROR);
     const current = Number(lic.expiresat) || 0;
     if (lic.lifetime === true || current >= LIFETIME_THRESHOLD) throw httpError(409, 'this server already has a lifetime license');
     const expiresat = lifetime ? LIFETIME_THRESHOLD : Math.max(current, unixNow()) + plan.seconds;
@@ -3559,7 +3562,13 @@ function startDashboardApi({ db, running, support = null, port }) {
       tokenenc: FieldValue.delete(),
     };
 
+    // the price was fixed on this server when the order was made. anything else coming back from stripe is not delivered.
+    const charged = session.currency_conversion?.amount_total ?? session.amount_total;
+    const chargedCurrency = session.currency_conversion?.source_currency ?? session.currency;
+    const correctAmount = charged === first.data().amount && chargedCurrency === first.data().currency;
+
     try {
+      if (!correctAmount) throw httpError(409, 'the amount paid did not match this plan');
       const order = await db.runTransaction(async (tx) => {
         const snap = await tx.get(ref);
         if (snap.data()?.status !== 'pending') return null;
@@ -3639,6 +3648,59 @@ function startDashboardApi({ db, running, support = null, port }) {
     await licRef.update({ ...update, updatedat: new Date() });
   }
 
+  // a dispute can arrive before the payment's own webhook, so the order may need finishing first
+  async function orderForPayment(paymentIntent) {
+    const found = await purchases().where('paymentintent', '==', paymentIntent).limit(1).get();
+    if (!found.empty) return found.docs[0];
+    const orderId = (await stripe.getPaymentIntent(paymentIntent)).metadata?.orderid;
+    if (!orderId) return null;
+    await fulfilOrder(orderId);
+    const snap = await purchases().doc(orderId).get();
+    return snap.exists ? snap : null;
+  }
+
+  async function disputedLicenseRef(orderId, p) {
+    if (p.kind !== 'setup') {
+      const ref = db.collection('whitelist').doc(p.guildid);
+      return (await ref.get()).exists ? ref : null;
+    }
+    const found = await db.collection('whitelist').where('purchaseid', '==', orderId).limit(1).get();
+    return found.empty ? null : found.docs[0].ref;
+  }
+
+  async function openDispute(dispute) {
+    const order = await orderForPayment(dispute.payment_intent);
+    if (!order) return;
+    const p = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(order.ref);
+      const data = snap.data();
+      if (data.disputeid === dispute.id) return null;
+      tx.update(order.ref, {
+        ...(data.status === 'fulfilled' ? { status: 'disputed' } : {}),
+        disputeid: dispute.id,
+        disputereason: dispute.reason ?? null,
+        disputestatus: dispute.status ?? null,
+        disputeamount: dispute.amount ?? null,
+        disputedat: new Date(),
+      });
+      return data;
+    });
+    if (!p || p.status !== 'fulfilled') return;
+
+    // setting this makes the license loop in index.js stop the bot
+    const licRef = await disputedLicenseRef(order.id, p);
+    if (licRef) await licRef.set({ disputed: true, disputeorder: order.id, status: 'disputed', updatedat: new Date() }, { merge: true });
+    console.warn(`[dashboard] payment dispute on order ${order.id}, guild ${p.guildid}`);
+    audit(asUser(p.userid), 'payment dispute', `order ${order.id}, ${dispute.reason || 'no reason'}, license ${licRef ? 'cancelled' : 'not found'}`);
+    if (licRef) logAction(licRef.id, asUser(p.userid), 'license cancelled', 'a payment dispute was opened');
+  }
+
+  // the outcome is only recorded. whether a customer comes back after a won dispute stays your call.
+  async function closeDispute(dispute) {
+    const found = await purchases().where('paymentintent', '==', dispute.payment_intent).limit(1).get();
+    if (!found.empty) await found.docs[0].ref.update({ disputestatus: dispute.status ?? null });
+  }
+
   async function handleStripeEvent(req, res) {
     if (!stripe.enabled()) return res.status(503).json({ error: 'purchases are switched off' });
     let event;
@@ -3654,6 +3716,8 @@ function startDashboardApi({ db, running, support = null, port }) {
       const orderId = object.metadata?.orderid;
       if (['checkout.session.completed', 'checkout.session.async_payment_succeeded'].includes(event.type) && orderId) await fulfilOrder(orderId);
       if (['checkout.session.expired', 'checkout.session.async_payment_failed'].includes(event.type) && orderId) await expireOrder(orderId);
+      if (event.type === 'charge.dispute.created' && object.payment_intent) await openDispute(object);
+      if (event.type === 'charge.dispute.closed' && object.payment_intent) await closeDispute(object);
       if (event.type === 'charge.refunded' && object.refunded === true && object.payment_intent) {
         // also covers a full refund made from the stripe dashboard
         const found = await purchases().where('paymentintent', '==', object.payment_intent).limit(1).get();
@@ -3705,7 +3769,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       res.json({
         purchases: snap.docs.map((d) => {
           const { tokenenc, ...p } = d.data();
-          return { ...p, createdat: toMs(p.createdat), paidat: toMs(p.paidat), refundedat: toMs(p.refundedat) };
+          return { ...p, createdat: toMs(p.createdat), paidat: toMs(p.paidat), refundedat: toMs(p.refundedat), disputedat: toMs(p.disputedat) };
         }),
       });
     } catch (err) {
@@ -3740,6 +3804,25 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] refund failed:', err.message);
       res.status(500).json({ error: 'the refund went through but the license could not be changed' });
+    }
+  });
+
+  app.post('/api/admin/purchases/:id/restore', auth, primaryOnly, async (req, res) => {
+    const { id } = req.params;
+    if (!ORDER_ID.test(id)) return res.status(404).json({ error: 'that order was not found' });
+    try {
+      const ref = purchases().doc(id);
+      const snap = await ref.get();
+      if (!snap.exists || snap.data().status !== 'disputed') return res.status(400).json({ error: 'that order is not disputed' });
+
+      const found = await db.collection('whitelist').where('disputeorder', '==', id).limit(1).get();
+      if (!found.empty) await found.docs[0].ref.set({ disputed: false, disputeorder: FieldValue.delete(), status: 'active', updatedat: new Date() }, { merge: true });
+      await ref.update({ status: 'fulfilled', restoredat: new Date(), restoredby: req.discord.user.id });
+      audit(req, 'dispute restored', `order ${id}, license ${found.empty ? 'not found' : found.docs[0].id}`);
+      res.json({ ok: true, restored: !found.empty });
+    } catch (err) {
+      console.error('[dashboard] restore failed:', err.message);
+      res.status(500).json({ error: 'could not restore that license' });
     }
   });
 

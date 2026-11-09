@@ -240,6 +240,7 @@ async function startTenant(lic) {
   try {
     await instance.start(token);
     running.set(lic.guildid, { instance, tokenenc: lic.tokenenc });
+    lastStartAttempt.delete(lic.guildid); // the wait between tries is only for bots that fail to start
     if (lic.status !== 'active' || lic.lasterror) {
       await updateLicense(lic.guildid, { status: 'active', lasterror: null });
     }
@@ -259,6 +260,7 @@ async function reconcile(guildId) {
     const now = unixNow();
 
     if (!lic) {
+      lastStartAttempt.delete(guildId);
       if (run) await stopTenant(guildId);
       return;
     }
@@ -266,6 +268,12 @@ async function reconcile(guildId) {
     if (isBlacklisted(lic)) {
       if (run) await stopTenant(guildId);
       if (lic.status !== 'blacklisted') await updateLicense(guildId, { status: 'blacklisted' });
+      return;
+    }
+
+    // a payment dispute was opened. the dashboard tells the customer, and only an admin can lift it.
+    if (lic.disputed) {
+      if (run) await stopTenant(guildId);
       return;
     }
 
@@ -281,9 +289,9 @@ async function reconcile(guildId) {
     if (run && run.tokenenc !== lic.tokenenc) await stopTenant(guildId);
 
     if (!running.has(guildId)) {
-      const last = lastStartAttempt.get(guildId) || 0;
-      if (Date.now() - last >= RETRY_START_MS) {
-        lastStartAttempt.set(guildId, Date.now());
+      const last = lastStartAttempt.get(guildId);
+      if (!last || last.tokenenc !== lic.tokenenc || Date.now() - last.at >= RETRY_START_MS) {
+        lastStartAttempt.set(guildId, { at: Date.now(), tokenenc: lic.tokenenc });
         await startTenant(lic);
       }
     }
@@ -302,7 +310,7 @@ async function reconcile(guildId) {
 function botHealth() {
   const now = unixNow();
   return [...licenses.values()]
-    .filter((lic) => !isBlacklisted(lic) && lic.expiresat > now)
+    .filter((lic) => !isBlacklisted(lic) && !lic.disputed && lic.expiresat > now)
     .map((lic) => {
       const client = running.get(lic.guildid)?.instance.client;
       return {

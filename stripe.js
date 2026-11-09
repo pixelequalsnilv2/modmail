@@ -79,6 +79,8 @@ function createSession({ orderId, plan, currency, description, successUrl, cance
 
 const getSession = (id) => request('GET', `/checkout/sessions/${encodeURIComponent(id)}`, { expand: ['payment_intent.latest_charge'] });
 
+const getPaymentIntent = (id) => request('GET', `/payment_intents/${encodeURIComponent(id)}`);
+
 // refunding the same order twice is safe, stripe treats the second as the first
 async function refund(paymentIntent, orderId) {
   try {
@@ -105,4 +107,4 @@ function verifyWebhook(rawBody, header) {
   return JSON.parse(rawBody.toString('utf8'));
 }
 
-module.exports = { PLANS, CURRENCIES, planFor, enabled, encode, createSession, getSession, refund, verifyWebhook };
+module.exports = { PLANS, CURRENCIES, planFor, enabled, encode, createSession, getSession, getPaymentIntent, refund, verifyWebhook };
