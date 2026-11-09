@@ -3901,7 +3901,7 @@ function startDashboardApi({ db, running, support = null, port }) {
 
     const facts = tidyCase({
       documentdate: new Date(),
-      order: p,
+      order: { ...p, amounttext: `${(p.amount / 100).toFixed(2)} ${String(p.currency).toUpperCase()}` },
       stripe: {
         dispute,
         cardauthentication: { threedsecurecompleted: threeDS?.authenticated === true || threeDS?.result === 'authenticated', threedsecureresult: threeDS?.result ?? 'no 3d secure on this charge' },
