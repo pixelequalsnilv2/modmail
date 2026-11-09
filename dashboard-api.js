@@ -3750,6 +3750,7 @@ function startDashboardApi({ db, running, support = null, port }) {
         botName: p.botname,
         serverName: p.servername,
         expiresat: p.expiresat ?? null,
+        receiptUrl: p.receipturl ?? null,
         error: p.error ?? null,
       });
     } catch (err) {
