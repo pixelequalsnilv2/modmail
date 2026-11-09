@@ -3052,7 +3052,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       db.collection('blacklist').doc(serverId),
       db.collection('blacklist').doc(user.id)
     );
-    if (licSnap.exists) throw httpError(409, 'this server is already set up. use the redeem tab to add time');
+    if (licSnap.exists) throw httpError(409, 'this server is already set up. use the purchase tab to add time');
     if (bg.exists || bo.exists) throw httpError(403, 'this server or account is blacklisted');
 
     let me;
@@ -3137,7 +3137,7 @@ function startDashboardApi({ db, running, support = null, port }) {
         if ((keyData.uses || 0) >= (keyData.maxuses || 1)) throw httpError(410, 'that key has already been used up');
         if ((keyData.redeemedby || []).some((r) => String(r.userid) === user.id)) throw httpError(409, 'you have already redeemed this key');
 
-        if ((await tx.get(licRef)).exists) throw httpError(409, 'this server is already set up. use the redeem tab to add time');
+        if ((await tx.get(licRef)).exists) throw httpError(409, 'this server is already set up. use the purchase tab to add time');
         const [bg, bo] = await Promise.all([tx.get(db.collection('blacklist').doc(serverId)), tx.get(db.collection('blacklist').doc(user.id))]);
         if (bg.exists || bo.exists) throw httpError(403, 'this server or account is blacklisted');
 
@@ -3804,6 +3804,176 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] refund failed:', err.message);
       res.status(500).json({ error: 'the refund went through but the license could not be changed' });
+    }
+  });
+
+  /* ---------------- dispute document ---------------- */
+
+  // secrets, links that open private pages, and fields that say nothing about the case
+  const CASE_NOISE = new Set([
+    'tokenenc', 'client_secret', 'receipturl', 'receipt_url', 'url', 'success_url', 'cancel_url', 'return_url', 'object', 'livemode',
+    'categoryid', 'logchannelid', 'staffroleid', 'payment_method_options', 'payment_method_configuration_details', 'phone_number_collection',
+    'custom_text', 'custom_fields', 'tax_id_collection', 'shipping_options', 'after_expiration', 'invoice_creation', 'automatic_payment_methods',
+  ]);
+  const CASE_TIMES = new Set(['created', 'due_by', 'expires_at', 'expiresat', 'previousexpiresat', 'available_on', 'canceled_at']);
+
+  // readable, smaller json: dates spelled out, empty values and noise removed
+  function tidyCase(value, key = '') {
+    if (value === null || value === undefined || value === '') return undefined;
+    if (value instanceof Date) return value.toISOString();
+    if (typeof value.toDate === 'function') return value.toDate().toISOString();
+    if (typeof value === 'number' && CASE_TIMES.has(key)) return value >= LIFETIME_THRESHOLD ? 'lifetime' : new Date(value * 1000).toISOString();
+    if (Array.isArray(value)) return value.map((v) => tidyCase(v)).filter((v) => v !== undefined);
+    if (typeof value !== 'object') return value;
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (CASE_NOISE.has(k)) continue;
+      const cleaned = tidyCase(v, k);
+      const empty = cleaned === undefined || (typeof cleaned === 'object' && Object.keys(cleaned).length === 0);
+      if (!empty) out[k] = cleaned;
+    }
+    return out;
+  }
+
+  const docsOf = (snap) => snap?.docs ?? [];
+  const dateOf = (v) => (v ? new Date(toMs(v)).toISOString() : null);
+  const newestFirst = (a, b) => (toMs(b.data().createdat) || 0) - (toMs(a.data().createdat) || 0);
+
+  // everything known about one disputed order. only the customer's own support tickets are read in full,
+  // conversations between their server and its members are counted but never sent anywhere.
+  async function gatherDisputeCase(req, orderId, p) {
+    const dispute = await stripe.getDispute(p.disputeid);
+    const chargeId = typeof dispute.charge === 'string' ? dispute.charge : dispute.charge?.id;
+    const quiet = (promise) => Promise.resolve(promise).catch((err) => {
+      console.warn(`[dashboard] dispute case: ${err.message}`);
+      return null;
+    });
+
+    const licRef = await quiet(disputedLicenseRef(orderId, p));
+    const guildId = licRef?.id ?? p.guildid;
+    const col = (name) => db.collection(name);
+    const [session, warnings, licSnap, settings, tickets, messages, events, actions, audits, sameUser, sameEmail, owned, ownTickets, bg, bo] = await Promise.all([
+      p.sessionid ? quiet(stripe.getSession(p.sessionid)) : null,
+      chargeId ? quiet(stripe.getEarlyFraudWarnings(chargeId)) : null,
+      licRef ? quiet(licRef.get()) : null,
+      quiet(col('settings').doc(guildId).get()),
+      quiet(col('tickets').where('guildid', '==', guildId).get()),
+      quiet(col('messagerecord').where('guildid', '==', guildId).count().get()),
+      quiet(col('statusevents').where('guildid', '==', guildId).get()),
+      quiet(col('dashlog').doc(guildId).collection('entries').orderBy('at', 'desc').limit(150).get()),
+      quiet(col('auditlog').where('actor', '==', p.userid).limit(100).get()),
+      quiet(purchases().where('userid', '==', p.userid).get()),
+      p.email ? quiet(purchases().where('email', '==', p.email).get()) : null,
+      quiet(col('whitelist').where('ownerid', '==', p.userid).get()),
+      quiet(col('tickets').where('userid', '==', p.userid).limit(100).get()),
+      quiet(col('blacklist').doc(p.userid).get()),
+      quiet(col('blacklist').doc(guildId).get()),
+    ]);
+
+    const ticketRows = docsOf(tickets).map((d) => d.data());
+    const opened = ticketRows.map((t) => toMs(t.createdat)).filter(Boolean).sort((a, b) => a - b);
+    const paidAt = toMs(p.paidat) || 0;
+
+    const earlier = new Map([...docsOf(sameUser), ...docsOf(sameEmail)].filter((d) => d.id !== orderId).map((d) => [d.id, d.data()]));
+
+    // the customer's conversations with our own support team
+    const support = docsOf(ownTickets).filter((d) => d.data().guildid === SUPPORT_ID).sort(newestFirst);
+    const supportTickets = await Promise.all(
+      support.slice(0, 5).map(async (d) => {
+        const log = await quiet(readLogFor(req, d.id));
+        return {
+          opened: dateOf(d.data().createdat),
+          closed: dateOf(d.data().closedat),
+          status: d.data().status,
+          conversation: log?.status === 200 ? summaryLines(log.content).lines.join('\n').slice(-6000) : null,
+        };
+      })
+    );
+
+    const facts = tidyCase({
+      documentdate: new Date(),
+      order: p,
+      stripe: { dispute, checkoutsession: session ? { ...session, payment_intent: undefined } : null, earlyfraudwarnings: warnings?.data },
+      customer: {
+        discordid: p.userid,
+        discordusername: p.username,
+        discordaccountcreated: new Date(Number(BigInt(p.userid) >> 22n) + 1420070400000),
+        blacklistedaccount: Boolean(bo?.exists),
+        blacklistedserver: Boolean(bg?.exists),
+        licensesowned: docsOf(owned).length,
+        otherorders: [...earlier.values()].map((o) => ({ kind: o.kind, plan: o.planname, amount: o.amount, currency: o.currency, status: o.status, paid: o.paidat, server: o.servername, disputereason: o.disputereason, samediscordaccount: o.userid === p.userid })),
+        supportticketstotal: support.length,
+        supportticketsbeforedispute: support.filter((d) => toMs(d.data().createdat) < (toMs(p.disputedat) || Infinity)).length,
+        supporttickets: supportTickets,
+      },
+      license: licSnap?.exists ? { serverid: guildId, ...licSnap.data() } : { note: 'no license record exists for this order any more' },
+      serviceuse: {
+        settingsfieldssaved: settings?.exists ? Object.keys(settings.data()).length : 0,
+        tickets: {
+          total: ticketRows.length,
+          afterpayment: ticketRows.filter((t) => toMs(t.createdat) >= paidAt).length,
+          open: ticketRows.filter((t) => t.status === 'open').length,
+          closed: ticketRows.filter((t) => t.status === 'closed').length,
+          distinctusers: new Set(ticketRows.map((t) => t.userid)).size,
+          first: opened[0] ? new Date(opened[0]) : null,
+          last: opened.length ? new Date(opened[opened.length - 1]) : null,
+        },
+        messagesrelayed: messages?.data().count,
+        botevents: docsOf(events).map((d) => ({ type: d.data().type, at: d.data().at, bypurchaser: d.data().by === p.userid, detail: d.data().detail })).slice(0, 100),
+        dashboardactionsonthisserver: docsOf(actions).map((d) => ({ at: d.data().at, action: d.data().action, detail: d.data().detail, bypurchaser: d.data().actor === p.userid })),
+        accountactions: docsOf(audits).map((d) => ({ at: d.data().at, action: d.data().action, detail: d.data().detail })),
+      },
+    });
+    const reference = [
+      'EXACT REFERENCE DETAILS',
+      'Copied directly from our records. If anything further down differs from these, these are correct.',
+      '',
+      `Order id: ${orderId}`,
+      `Stripe dispute id: ${p.disputeid}`,
+      `Stripe payment id: ${p.paymentintent ?? 'not available'}`,
+      `Stripe charge id: ${chargeId ?? 'not available'}`,
+      `Dispute reason: ${dispute.reason ?? 'not available'}`,
+      `Card network reason code: ${dispute.payment_method_details?.card?.network_reason_code ?? 'not available'}`,
+      `Amount: ${(p.amount / 100).toFixed(2)} ${String(p.currency).toUpperCase()}`,
+      `Evidence due by: ${dispute.evidence_details?.due_by ? new Date(dispute.evidence_details.due_by * 1000).toUTCString() : 'not available'}`,
+      `Plan: ${p.planname}`,
+      `Paid: ${p.paidat ? new Date(toMs(p.paidat)).toUTCString() : 'not available'}`,
+      `Discord user: ${p.username} (${p.userid})`,
+      `Discord server: ${p.servername} (${guildId})`,
+      `Bot: ${p.botname ?? 'not available'} (${p.botid ?? 'not available'})`,
+      `Customer email: ${p.email ?? 'not available'}`,
+      `Customer name: ${p.payername ?? 'not available'}`,
+    ].join('\r\n');
+    return { caseData: JSON.stringify(facts).slice(0, 200000), reference };
+  }
+
+  const disputeDocumentLimited = makeLimiter(5, 60 * 1000);
+
+  app.post('/api/admin/purchases/:id/dispute-document', auth, primaryOnly, async (req, res) => {
+    const { id } = req.params;
+    if (!ORDER_ID.test(id)) return res.status(404).json({ error: 'that order was not found' });
+    if (disputeDocumentLimited(req.discord.user.id)) return res.status(429).json({ error: 'too many attempts, wait a minute and try again' });
+    if (!ai.configured()) return res.status(503).json({ error: 'ai is not set up on this bot' });
+    if (!stripe.enabled()) return res.status(503).json({ error: 'stripe is not configured' });
+    try {
+      const snap = await purchases().doc(id).get();
+      if (!snap.exists || !snap.data().disputeid) return res.status(400).json({ error: 'that order has no dispute' });
+
+      let gathered;
+      try {
+        gathered = await gatherDisputeCase(req, id, snap.data());
+      } catch (err) {
+        console.error(`[dashboard] could not read dispute ${snap.data().disputeid}: ${err.message}`);
+        return res.status(502).json({ error: 'could not read that dispute from stripe' });
+      }
+
+      const written = await ai.writeDisputeDocument(gathered.caseData);
+      audit(req, 'dispute document', `order ${id}`);
+      res.json({ text: `${gathered.reference}\r\n\r\n\r\n${written}` });
+    } catch (err) {
+      if (err instanceof ai.SummaryError) return res.status(503).json({ error: err.message });
+      console.error('[dashboard] dispute document failed:', err.message);
+      res.status(500).json({ error: 'could not write the document' });
     }
   });
 
