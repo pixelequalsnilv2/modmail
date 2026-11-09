@@ -19,6 +19,7 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
 const { createModmailInstance, statusCommandJSON } = require('./modmail');
 const { startDashboardApi } = require('./dashboard-api');
+const { renewalNotice, expiredNotice } = require('./license-notices');
 const metrics = require('./metrics');
 const { createOutageMonitor } = require('./outage-monitor');
 
@@ -30,8 +31,6 @@ const OWNER_IDS = new Set((process.env.OWNER_IDS || '').split(',').map((s) => s.
 const CONTROL_TOKEN = process.env.CONTROL_BOT_TOKEN;
 const SUPPORT_GUILD_ID = (process.env.SUPPORT_GUILD_ID || '').trim();
 const CONTROL_STATUS = process.env.CONTROL_STATUS || 'dm to purchase';
-const RENEW_MESSAGE = process.env.RENEW_MESSAGE || 'please contact the bot owner to renew.';
-const EXPIRED_MESSAGE = process.env.EXPIRED_MESSAGE || 'please contact the bot owner to renew.';
 const RENEWAL_WINDOW = 7 * 24 * 60 * 60;
 const TICK_MS = 60 * 1000;
 const RETRY_START_MS = 5 * 60 * 1000;
@@ -175,17 +174,19 @@ async function claimNotice(guildId, field, expiresat) {
   });
 }
 
-async function notifyOwner(lic, embed, field) {
+// buildNotice gets the bot sending the dm and the server's name
+async function notifyOwner(lic, buildNotice, field) {
   const claimed = await claimNotice(lic.guildid, field, lic.expiresat);
   if (!claimed) return false;
   lic[field] = lic.expiresat;
 
   const tenantClient = running.get(lic.guildid)?.instance.client;
+  const serverName = tenantClient?.guilds.cache.get(lic.guildid)?.name ?? control.guilds.cache.get(lic.guildid)?.name;
   for (const c of [tenantClient, control]) {
     if (!c || !c.isReady()) continue;
     try {
       const user = await c.users.fetch(lic.ownerid);
-      await user.send({ embeds: [embed] });
+      await user.send({ embeds: [buildNotice(c, serverName)] });
       return true;
     } catch (err) {
       console.warn(
@@ -196,27 +197,6 @@ async function notifyOwner(lic, embed, field) {
   console.warn(`[license] could not DM owner ${lic.ownerid} for guild ${lic.guildid}`);
   await updateLicense(lic.guildid, { [`${field}failed`]: true }).catch(() => {});
   return false;
-}
-
-function renewalEmbed(lic) {
-  return new EmbedBuilder()
-    .setColor(0xbac0e6)
-    .setTitle('modmail renewal reminder')
-    .setDescription(
-      `your modmail subscription for server \`${lic.guildid}\` expires <t:${lic.expiresat}:R> (<t:${lic.expiresat}:F>).\n\n` +
-        `once it expires modmail will stop working. ${RENEW_MESSAGE}`
-    )
-    .setTimestamp();
-}
-
-function expiredEmbed(lic) {
-  return new EmbedBuilder()
-    .setColor(0xbac0e6)
-    .setTitle('modmail subscription expired')
-    .setDescription(
-      `your modmail subscription for server \`${lic.guildid}\` expired <t:${lic.expiresat}:R>, so modmail has been turned off.\n\n${EXPIRED_MESSAGE}`
-    )
-    .setTimestamp();
 }
 
 async function stopTenant(guildId) {
@@ -279,7 +259,7 @@ async function reconcile(guildId) {
 
     if (lic.expiresat <= now) {
       if (lic.expirynoticefor !== lic.expiresat) {
-        await notifyOwner(lic, expiredEmbed(lic), 'expirynoticefor');
+        await notifyOwner(lic, expiredNotice, 'expirynoticefor');
       }
       if (run) await stopTenant(guildId);
       if (lic.status !== 'expired') await updateLicense(guildId, { status: 'expired' });
@@ -297,7 +277,7 @@ async function reconcile(guildId) {
     }
 
     if (lic.expiresat - now <= RENEWAL_WINDOW && lic.renewalnoticefor !== lic.expiresat) {
-      await notifyOwner(lic, renewalEmbed(lic), 'renewalnoticefor');
+      await notifyOwner(lic, renewalNotice, 'renewalnoticefor');
     }
   } catch (err) {
     console.error(`[license] reconcile error for ${guildId}:`, err);

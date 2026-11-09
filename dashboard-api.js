@@ -15,6 +15,7 @@ const { createModmailInstance, NOTE_MAX_LENGTH, DURATION_LIMITS } = require('./m
 const ai = require('./ai');
 const metrics = require('./metrics');
 const stripe = require('./stripe');
+const { renewalNotice } = require('./license-notices');
 
 const DISCORD_API = 'https://discord.com/api/v10';
 // the discord app the website logs in with. this id is public, it is part of the login link.
@@ -2682,19 +2683,13 @@ function startDashboardApi({ db, running, support = null, port }) {
       const last = toUnix(lic.lastreminderat);
       if (last && unixNow() - last < 3600) return res.status(429).json({ error: 'this owner was reminded in the last hour' });
 
-      const expiresat = Number(lic.expiresat);
-      const embed = {
-        title: 'modmail renewal reminder',
-        description: `your modmail subscription for server \`${id}\` expires <t:${expiresat}:R> (<t:${expiresat}:F>).\n\nonce it expires modmail will stop working. ${process.env.RENEW_MESSAGE || 'please contact the bot owner to renew.'}`,
-        color: 0x5865f2,
-      };
-
+      const serverName = clientFor(id)?.guilds?.cache?.get(id)?.name ?? support?.client?.guilds?.cache?.get(id)?.name;
       let sent = false;
       for (const client of [clientFor(id), support?.client]) {
         if (!client?.isReady?.()) continue;
         try {
           const owner = await client.users.fetch(lic.ownerid);
-          await owner.send({ embeds: [embed] });
+          await owner.send({ embeds: [renewalNotice(client, serverName)] });
           sent = true;
           break;
         } catch (err) {
