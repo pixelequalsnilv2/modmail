@@ -3858,7 +3858,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       licRef ? quiet(licRef.get()) : null,
       quiet(col('settings').doc(guildId).get()),
       quiet(col('tickets').where('guildid', '==', guildId).get()),
-      quiet(col('messagerecord').where('guildid', '==', guildId).count().get()),
+      quiet(col('messagerecord').where('guildid', '==', guildId).limit(5000).get()),
       quiet(col('statusevents').where('guildid', '==', guildId).get()),
       quiet(col('dashlog').doc(guildId).collection('entries').orderBy('at', 'desc').limit(150).get()),
       quiet(col('auditlog').where('actor', '==', p.userid).limit(100).get()),
@@ -3873,6 +3873,20 @@ function startDashboardApi({ db, running, support = null, port }) {
     const ticketRows = docsOf(tickets).map((d) => d.data());
     const opened = ticketRows.map((t) => toMs(t.createdat)).filter(Boolean).sort((a, b) => a - b);
     const paidAt = toMs(p.paidat) || 0;
+    const disputedAt = toMs(p.disputedat) || Date.now();
+    // only what happened between this payment and its dispute is evidence that this order was used
+    const period = (v) => {
+      const ms = toMs(v) || 0;
+      if (ms < paidAt) return 'before this order';
+      return ms <= disputedAt ? 'during this order' : 'after the dispute';
+    };
+    const duringOrder = (rows, field) => rows.filter((r) => period(r[field]) === 'during this order').length;
+    const actionRows = docsOf(actions).map((d) => d.data());
+    const eventRows = docsOf(events).map((d) => d.data());
+    const messageRows = docsOf(messages).map((d) => d.data());
+    const chargeObject = typeof dispute.charge === 'object' ? dispute.charge : null;
+    const threeDS = chargeObject?.payment_method_details?.card?.three_d_secure;
+    const YEAR_DAYS = 365;
 
     const earlier = new Map([...docsOf(sameUser), ...docsOf(sameEmail)].filter((d) => d.id !== orderId).map((d) => [d.id, d.data()]));
 
@@ -3885,7 +3899,7 @@ function startDashboardApi({ db, running, support = null, port }) {
           opened: dateOf(d.data().createdat),
           closed: dateOf(d.data().closedat),
           status: d.data().status,
-          conversation: log?.status === 200 ? summaryLines(log.content).lines.join('\n').slice(-6000) : null,
+          conversation: log?.status === 200 ? summaryLines(log.content).lines.join('\n').replace(/[\w-]{20,}\.[\w-]{4,}\.[\w-]{20,}/g, '[bot token removed]').slice(-6000) : null,
         };
       })
     );
@@ -3893,7 +3907,12 @@ function startDashboardApi({ db, running, support = null, port }) {
     const facts = tidyCase({
       documentdate: new Date(),
       order: p,
-      stripe: { dispute, checkoutsession: session ? { ...session, payment_intent: undefined } : null, earlyfraudwarnings: warnings?.data },
+      stripe: {
+        dispute,
+        cardauthentication: { threedsecurecompleted: threeDS?.authenticated === true || threeDS?.result === 'authenticated', threedsecureresult: threeDS?.result ?? 'no 3d secure on this charge' },
+        checkoutsession: session ? { ...session, payment_intent: undefined } : null,
+        earlyfraudwarnings: warnings?.data,
+      },
       customer: {
         discordid: p.userid,
         discordusername: p.username,
@@ -3901,33 +3920,65 @@ function startDashboardApi({ db, running, support = null, port }) {
         blacklistedaccount: Boolean(bo?.exists),
         blacklistedserver: Boolean(bg?.exists),
         licensesowned: docsOf(owned).length,
-        otherorders: [...earlier.values()].map((o) => ({ kind: o.kind, plan: o.planname, amount: o.amount, currency: o.currency, status: o.status, paid: o.paidat, server: o.servername, disputereason: o.disputereason, samediscordaccount: o.userid === p.userid })),
+        otherorders: [...earlier.values()].map((o) => ({
+          kind: o.kind,
+          plan: o.planname,
+          amount: o.amount,
+          currency: o.currency,
+          status: o.status,
+          ordered: o.createdat,
+          paid: o.paidat,
+          daysbeforethisorder: o.paidat ? Math.round((paidAt - toMs(o.paidat)) / 86400000) : null,
+          server: o.servername,
+          disputed: Boolean(o.disputeid),
+          refunded: Boolean(o.refundedat),
+          samediscordaccount: o.userid === p.userid,
+          samecardlast4: Boolean(o.card && o.card === p.card),
+        })),
+        compellingevidenceorders: [...earlier.values()].filter((o) => {
+          const days = o.paidat ? (paidAt - toMs(o.paidat)) / 86400000 : 0;
+          return o.card && o.card === p.card && !o.disputeid && !o.refundedat && o.status === 'fulfilled' && days >= 120 && days <= YEAR_DAYS;
+        }).length,
         supportticketstotal: support.length,
         supportticketsbeforedispute: support.filter((d) => toMs(d.data().createdat) < (toMs(p.disputedat) || Infinity)).length,
         supporttickets: supportTickets,
       },
       license: licSnap?.exists ? { serverid: guildId, ...licSnap.data() } : { note: 'no license record exists for this order any more' },
       serviceuse: {
-        settingsfieldssaved: settings?.exists ? Object.keys(settings.data()).length : 0,
-        tickets: {
-          total: ticketRows.length,
-          afterpayment: ticketRows.filter((t) => toMs(t.createdat) >= paidAt).length,
-          open: ticketRows.filter((t) => t.status === 'open').length,
-          closed: ticketRows.filter((t) => t.status === 'closed').length,
-          distinctusers: new Set(ticketRows.map((t) => t.userid)).size,
-          first: opened[0] ? new Date(opened[0]) : null,
-          last: opened.length ? new Date(opened[opened.length - 1]) : null,
+        thisorder: {
+          paid: p.paidat,
+          disputeopened: p.disputedat,
+          secondsbetweenpaymentanddispute: p.paidat && p.disputedat ? Math.round((disputedAt - paidAt) / 1000) : null,
+          ticketsopened: duringOrder(ticketRows, 'createdat'),
+          messagesrelayed: duringOrder(messageRows, 'timestamp'),
+          botevents: duringOrder(eventRows, 'at'),
+          dashboardactions: duringOrder(actionRows, 'at'),
+          dashboardactionsbypurchaser: duringOrder(actionRows.filter((a) => a.actor === p.userid), 'at'),
         },
-        messagesrelayed: messages?.data().count,
-        botevents: docsOf(events).map((d) => ({ type: d.data().type, at: d.data().at, bypurchaser: d.data().by === p.userid, detail: d.data().detail })).slice(0, 100),
-        dashboardactionsonthisserver: docsOf(actions).map((d) => ({ at: d.data().at, action: d.data().action, detail: d.data().detail, bypurchaser: d.data().actor === p.userid })),
-        accountactions: docsOf(audits).map((d) => ({ at: d.data().at, action: d.data().action, detail: d.data().detail })),
+        wholeserverhistory: {
+          note: 'includes earlier licenses on this server, so it is not evidence that this order was used',
+          settingsfieldssaved: settings?.exists ? Object.keys(settings.data()).length : 0,
+          ticketsopened: ticketRows.length,
+          ticketsopen: ticketRows.filter((t) => t.status === 'open').length,
+          ticketsclosed: ticketRows.filter((t) => t.status === 'closed').length,
+          distinctticketusers: new Set(ticketRows.map((t) => t.userid)).size,
+          firstticket: opened[0] ? new Date(opened[0]) : null,
+          lastticket: opened.length ? new Date(opened[opened.length - 1]) : null,
+          messagesrelayed: messageRows.length,
+        },
+        botevents: eventRows.slice(0, 100).map((e) => ({ type: e.type, at: e.at, period: period(e.at), bypurchaser: e.by === p.userid, detail: e.detail })),
+        dashboardactionsonthisserver: actionRows.map((a) => ({ at: a.at, period: period(a.at), action: a.action, detail: a.detail, bypurchaser: a.actor === p.userid })),
+        customeraccountactions: docsOf(audits)
+          .map((d) => d.data())
+          .filter((a) => /^(self-service|purchase|payment dispute)/.test(a.action || ''))
+          .map((a) => ({ at: a.at, period: period(a.at), action: a.action, detail: a.detail })),
       },
     });
     const reference = [
       'EXACT REFERENCE DETAILS',
       'Copied directly from our records. If anything further down differs from these, these are correct.',
       '',
+      'Seller: Caiden Dawson, owner of modmail.online',
       `Order id: ${orderId}`,
       `Stripe dispute id: ${p.disputeid}`,
       `Stripe payment id: ${p.paymentintent ?? 'not available'}`,
