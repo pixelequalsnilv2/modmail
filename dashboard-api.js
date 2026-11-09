@@ -14,6 +14,7 @@ const { buildStats, buildStaff, RANGES: STATS_RANGES, STAFF_RANGES } = require('
 const { createModmailInstance, NOTE_MAX_LENGTH, DURATION_LIMITS } = require('./modmail');
 const ai = require('./ai');
 const metrics = require('./metrics');
+const stripe = require('./stripe');
 
 const DISCORD_API = 'https://discord.com/api/v10';
 // the discord app the website logs in with. this id is public, it is part of the login link.
@@ -214,6 +215,9 @@ function startDashboardApi({ db, running, support = null, port }) {
     if (req.path.startsWith('/api/')) metrics.addrequest();
     next();
   });
+
+  // stripe signs the exact bytes it sends, so this one route has to run before the body is parsed
+  app.post('/api/stripe/webhook', express.raw({ type: () => true, limit: '256kb' }), (req, res) => handleStripeEvent(req, res));
 
   app.use(express.json({ limit: '16kb' }));
 
@@ -3017,62 +3021,105 @@ function startDashboardApi({ db, running, support = null, port }) {
     res.json(out);
   });
 
+  // everything a new setup needs, checked the same way for keys and purchases. throws httpError when it cannot go ahead.
+  async function checkSetup(body, { user, guilds }) {
+    const serverId = String(body?.serverId ?? '').trim();
+    const token = String(body?.token ?? '').trim();
+    const categoryId = String(body?.categoryId ?? '').trim();
+    const logChannelId = String(body?.logChannelId ?? '').trim();
+    const staffRoleId = String(body?.staffRoleId ?? '').trim();
+
+    if (!isSnowflake(serverId)) throw httpError(400, 'enter a valid server id');
+    if (!token) throw httpError(400, 'enter your bot token');
+    if (!isSnowflake(categoryId)) throw httpError(400, 'choose a ticket category');
+    if (logChannelId && !isSnowflake(logChannelId)) throw httpError(400, 'invalid log channel');
+    if (staffRoleId && !isSnowflake(staffRoleId)) throw httpError(400, 'invalid staff role');
+    if (isSupport(serverId)) throw httpError(400, 'that server cannot be set up here');
+
+    const guild = guilds.find((g) => g.id === serverId);
+    if (!guild || !canManage(guild)) throw httpError(403, 'you need administrator or manage server in that server');
+
+    const [licSnap, bg, bo] = await db.getAll(
+      db.collection('whitelist').doc(serverId),
+      db.collection('blacklist').doc(serverId),
+      db.collection('blacklist').doc(user.id)
+    );
+    if (licSnap.exists) throw httpError(409, 'this server is already set up. use the redeem tab to add time');
+    if (bg.exists || bo.exists) throw httpError(403, 'this server or account is blacklisted');
+
+    let me;
+    try {
+      me = await discordAsBot('/users/@me', token);
+    } catch {
+      throw httpError(400, 'that bot token is invalid');
+    }
+
+    const appInfo = await discordAsBot('/applications/@me', token).catch(() => null);
+    const flags = Number(appInfo?.flags || 0);
+    if (!(flags & INTENT_MESSAGE_CONTENT) || !(flags & INTENT_GUILD_MEMBERS)) {
+      throw httpError(400, 'turn on the message content and server members intents for your bot in the discord developer portal');
+    }
+
+    let channels;
+    let roles;
+    try {
+      await discordAsBot(`/guilds/${serverId}`, token);
+      [channels, roles] = await Promise.all([discordAsBot(`/guilds/${serverId}/channels`, token), discordAsBot(`/guilds/${serverId}/roles`, token)]);
+    } catch {
+      throw httpError(400, 'your bot is not in that server yet. invite it first');
+    }
+    if (!channels.some((c) => c.id === categoryId && c.type === 4)) throw httpError(400, 'that ticket category does not exist');
+    if (logChannelId && !channels.some((c) => c.id === logChannelId && (c.type === 0 || c.type === 5))) throw httpError(400, 'that log channel does not exist');
+    if (staffRoleId && !roles.some((r) => r.id === staffRoleId)) throw httpError(400, 'that staff role does not exist');
+
+    const reuse = await db.collection('whitelist').where('botid', '==', me.id).limit(1).get();
+    if (!reuse.empty) throw httpError(409, 'that bot is already running for another server');
+
+    return { serverId, token, categoryId, logChannelId, staffRoleId, guild, me };
+  }
+
+  // the license and first settings for a new server, as part of a transaction
+  function writeNewLicense(tx, { serverId, ownerId, tokenenc, botId, expiresat, lifetime, purchaseId, categoryId, logChannelId, staffRoleId }) {
+    tx.set(db.collection('whitelist').doc(serverId), {
+      guildid: serverId,
+      ownerid: ownerId,
+      tokenenc,
+      botid: botId,
+      expiresat,
+      ...(lifetime ? { lifetime: true } : {}),
+      ...(purchaseId ? { purchaseid: purchaseId } : {}),
+      status: 'active',
+      renewalnoticefor: null,
+      expirynoticefor: null,
+      lasterror: null,
+      addedby: ownerId,
+      source: purchaseId ? 'purchase' : 'self-service',
+      createdat: new Date(),
+      updatedat: new Date(),
+    });
+    tx.set(
+      db.collection('settings').doc(serverId),
+      {
+        modcategoryid: categoryId,
+        ...(logChannelId ? { modmaillogchannelid: logChannelId } : {}),
+        ...(staffRoleId ? { staffroles: [staffRoleId] } : {}),
+        updatedat: new Date(),
+      },
+      { merge: true }
+    );
+  }
+
   // final step: uses the key, creates the license and settings, and brings the bot online
   app.post('/api/setup/complete', auth, async (req, res) => {
-    const { user, guilds } = req.discord;
+    const { user } = req.discord;
     if (setupCompleteLimited(user.id)) return res.status(429).json({ error: 'too many attempts, wait a minute and try again' });
 
-    const bad = (msg) => res.status(400).json({ error: msg });
-    const serverId = String(req.body?.serverId ?? '').trim();
-    const token = String(req.body?.token ?? '').trim();
-    const categoryId = String(req.body?.categoryId ?? '').trim();
-    const logChannelId = String(req.body?.logChannelId ?? '').trim();
-    const staffRoleId = String(req.body?.staffRoleId ?? '').trim();
-
-    if (!isSnowflake(serverId)) return bad('enter a valid server id');
-    if (!token) return bad('enter your bot token');
-    if (!isSnowflake(categoryId)) return bad('choose a ticket category');
-    if (logChannelId && !isSnowflake(logChannelId)) return bad('invalid log channel');
-    if (staffRoleId && !isSnowflake(staffRoleId)) return bad('invalid staff role');
-    if (isSupport(serverId)) return bad('that server cannot be set up here');
-
     try {
-      const guild = guilds.find((g) => g.id === serverId);
-      if (!guild || !canManage(guild)) return res.status(403).json({ error: 'you need administrator or manage server in that server' });
-
       const key = await resolveSetupKey(req.body?.key, user);
-
-      let me;
-      try {
-        me = await discordAsBot('/users/@me', token);
-      } catch {
-        return bad('that bot token is invalid');
-      }
-
-      const appInfo = await discordAsBot('/applications/@me', token).catch(() => null);
-      const flags = Number(appInfo?.flags || 0);
-      if (!(flags & INTENT_MESSAGE_CONTENT) || !(flags & INTENT_GUILD_MEMBERS)) {
-        return bad('turn on the message content and server members intents for your bot in the discord developer portal');
-      }
-
-      let channels;
-      let roles;
-      try {
-        await discordAsBot(`/guilds/${serverId}`, token);
-        [channels, roles] = await Promise.all([discordAsBot(`/guilds/${serverId}/channels`, token), discordAsBot(`/guilds/${serverId}/roles`, token)]);
-      } catch {
-        return bad('your bot is not in that server yet. invite it first');
-      }
-      if (!channels.some((c) => c.id === categoryId && c.type === 4)) return bad('that ticket category does not exist');
-      if (logChannelId && !channels.some((c) => c.id === logChannelId && (c.type === 0 || c.type === 5))) return bad('that log channel does not exist');
-      if (staffRoleId && !roles.some((r) => r.id === staffRoleId)) return bad('that staff role does not exist');
-
-      const reuse = await db.collection('whitelist').where('botid', '==', me.id).limit(1).get();
-      if (!reuse.empty) return res.status(409).json({ error: 'that bot is already running for another server' });
+      const { serverId, token, categoryId, logChannelId, staffRoleId, guild, me } = await checkSetup(req.body, req.discord);
 
       const tokenenc = encryptToken(token);
       const licRef = db.collection('whitelist').doc(serverId);
-      const settingsRef = db.collection('settings').doc(serverId);
 
       await db.runTransaction(async (tx) => {
         // the key is checked again inside the transaction so two people cannot use the same one
@@ -3092,31 +3139,7 @@ function startDashboardApi({ db, running, support = null, port }) {
           redeemedby: [...(keyData.redeemedby || []), { userid: user.id, guildid: serverId, at: new Date() }],
         });
 
-        tx.set(licRef, {
-          guildid: serverId,
-          ownerid: user.id,
-          tokenenc,
-          botid: me.id,
-          expiresat,
-          status: 'active',
-          renewalnoticefor: null,
-          expirynoticefor: null,
-          lasterror: null,
-          addedby: user.id,
-          source: 'self-service',
-          createdat: new Date(),
-          updatedat: new Date(),
-        });
-        tx.set(
-          settingsRef,
-          {
-            modcategoryid: categoryId,
-            ...(logChannelId ? { modmaillogchannelid: logChannelId } : {}),
-            ...(staffRoleId ? { staffroles: [staffRoleId] } : {}),
-            updatedat: new Date(),
-          },
-          { merge: true }
-        );
+        writeNewLicense(tx, { serverId, ownerId: user.id, tokenenc, botId: me.id, expiresat, categoryId, logChannelId, staffRoleId });
       });
 
       console.log(`[dashboard] self service setup by ${user.id} for guild ${serverId}`);
@@ -3305,19 +3328,22 @@ function startDashboardApi({ db, running, support = null, port }) {
     })
   );
 
+  async function endLicense(id) {
+    await db.collection('whitelist').doc(id).delete();
+    const run = running.get(id);
+    if (run) {
+      running.delete(id);
+      await run.instance.stop().catch((e) => console.warn(`[dashboard] stop failed for ${id}: ${e.message}`));
+    }
+  }
+
   // ends the license right away. settings and logs are left for the normal 30 day cleanup.
   app.post('/api/servers/:id/cancel', auth, serverAccess, licenseOwnerOnly, writable, (req, res) =>
     withLicenseLock(req, res, 'could not cancel that license', async () => {
       if (req.body?.confirm !== 'cancel') throw httpError(400, 'type cancel to confirm');
       const { id } = req.license;
 
-      await db.collection('whitelist').doc(id).delete();
-
-      const run = running.get(id);
-      if (run) {
-        running.delete(id);
-        await run.instance.stop().catch((e) => console.warn(`[dashboard] stop failed for ${id}: ${e.message}`));
-      }
+      await endLicense(id);
 
       console.log(`[dashboard] license for guild ${id} cancelled by ${req.discord.user.id}`);
       audit(req, 'self-service cancel', `${id} cancelled by its owner`);
@@ -3325,6 +3351,397 @@ function startDashboardApi({ db, running, support = null, port }) {
       res.json({ ok: true });
     })
   );
+
+  /* ---------------- stripe purchases ---------------- */
+  // purchases/{orderId} is written before the customer pays and holds what is needed to finish the order. the bot token
+  // stays encrypted and is deleted as soon as the order is paid or abandoned.
+
+  const purchases = () => db.collection('purchases');
+  const SITE_URL = (process.env.SITE_URL || 'https://modmail.online').trim().replace(/\/+$/, '');
+  const ORDER_ID = /^[0-9a-f-]{36}$/;
+  const ABANDONED_AFTER_MS = 2 * 60 * 60 * 1000; // stripe closes an unpaid checkout after an hour
+  const checkoutLimited = makeLimiter(5, 60 * 1000);
+  const asUser = (id) => ({ discord: { user: { id } } });
+  const toMs = (v) => (v?.toMillis ? v.toMillis() : v ? new Date(v).getTime() : null);
+
+  function readChoice(body) {
+    const plan = stripe.planFor(body?.plan);
+    const currency = String(body?.currency ?? '');
+    if (!plan) throw httpError(400, 'choose a plan');
+    if (!stripe.CURRENCIES.includes(currency)) throw httpError(400, 'choose a currency');
+    return { planId: String(body.plan), plan, currency };
+  }
+
+  // saves the order, then opens a stripe checkout for it
+  async function startCheckout(res, { planId, plan, currency }, user, order, description) {
+    const orderId = crypto.randomUUID();
+    const ref = purchases().doc(orderId);
+    await ref.set({
+      ...order,
+      orderid: orderId,
+      status: 'pending',
+      plan: planId,
+      planname: plan.name,
+      amount: plan[currency],
+      currency,
+      userid: user.id,
+      username: user.username,
+      createdat: new Date(),
+    });
+    try {
+      const session = await stripe.createSession({
+        orderId,
+        plan,
+        currency,
+        description,
+        successUrl: `${SITE_URL}/?checkout=${orderId}`,
+        cancelUrl: `${SITE_URL}/`,
+        metadata: { guildid: order.guildid, userid: user.id },
+      });
+      await ref.update({ sessionid: session.id });
+      res.json({ url: session.url });
+    } catch (err) {
+      await ref.delete().catch(() => null);
+      console.error('[dashboard] could not start a checkout:', err.message);
+      res.status(502).json({ error: 'could not start the payment, try again in a moment' });
+    }
+  }
+
+  function checkoutRoute(failure, work) {
+    return async (req, res) => {
+      if (!stripe.enabled()) return res.status(503).json({ error: 'purchases are not available right now' });
+      if (checkoutLimited(req.discord.user.id)) return res.status(429).json({ error: 'too many attempts, wait a minute and try again' });
+      try {
+        await work(req, res);
+      } catch (err) {
+        if (err.status) return res.status(err.status).json({ error: err.message });
+        console.error(`[dashboard] ${failure}:`, err.message);
+        res.status(500).json({ error: failure });
+      }
+    };
+  }
+
+  app.get('/api/checkout/plans', (_req, res) => {
+    res.json({
+      enabled: stripe.enabled(),
+      plans: Object.entries(stripe.PLANS).map(([id, p]) => ({ id, name: p.name, seconds: p.seconds, gbp: p.gbp, usd: p.usd })),
+    });
+  });
+
+  app.post(
+    '/api/checkout/setup',
+    auth,
+    checkoutRoute('could not start the payment', async (req, res) => {
+      const choice = readChoice(req.body);
+      const { user } = req.discord;
+      const { serverId, token, categoryId, logChannelId, staffRoleId, guild, me } = await checkSetup(req.body, req.discord);
+      await startCheckout(
+        res,
+        choice,
+        user,
+        {
+          kind: 'setup',
+          guildid: serverId,
+          servername: guild.name,
+          botid: me.id,
+          botname: me.username,
+          tokenenc: encryptToken(token),
+          categoryid: categoryId,
+          logchannelid: logChannelId,
+          staffroleid: staffRoleId,
+        },
+        `new setup for ${guild.name}`
+      );
+    })
+  );
+
+  app.post(
+    '/api/checkout/extend',
+    auth,
+    checkoutRoute('could not start the payment', async (req, res) => {
+      const choice = readChoice(req.body);
+      const { user, guilds } = req.discord;
+      const serverId = String(req.body?.serverId ?? '').trim();
+      if (!isSnowflake(serverId) || isSupport(serverId)) throw httpError(400, 'choose a server first');
+
+      const licSnap = await db.collection('whitelist').doc(serverId).get();
+      if (!licSnap.exists) throw httpError(404, 'that server is not whitelisted');
+      const lic = normalize(serverId, licSnap.data());
+      const guild = guilds.find((g) => g.id === serverId);
+      if (lic.ownerid !== user.id && !(guild && canManage(guild))) throw httpError(403, 'you do not manage this server');
+      if (lic.lifetime === true || Number(lic.expiresat) >= LIFETIME_THRESHOLD) throw httpError(400, 'this server already has a lifetime license');
+      const [bg, bo] = await db.getAll(db.collection('blacklist').doc(serverId), db.collection('blacklist').doc(lic.ownerid || '0'));
+      if (bg.exists || bo.exists || lic.status === 'blacklisted') throw httpError(403, 'this server is blacklisted');
+
+      const name = guild?.name ?? serverId;
+      await startCheckout(res, choice, user, { kind: 'extend', guildid: serverId, servername: name, botid: lic.botid || null, botname: null }, `more time for ${name}`);
+    })
+  );
+
+  // applies a paid order inside the transaction. an httpError means it can no longer be delivered, so it gets refunded.
+  async function applyPurchase(tx, orderId, p) {
+    const plan = stripe.planFor(p.plan);
+    if (!plan) throw httpError(400, 'that plan no longer exists');
+    const licRef = db.collection('whitelist').doc(p.guildid);
+    const lifetime = plan.seconds === null;
+
+    if (p.kind === 'setup') {
+      const [licSnap, reuse, bg, bo] = await Promise.all([
+        tx.get(licRef),
+        tx.get(db.collection('whitelist').where('botid', '==', p.botid).limit(1)),
+        tx.get(db.collection('blacklist').doc(p.guildid)),
+        tx.get(db.collection('blacklist').doc(p.userid)),
+      ]);
+      if (licSnap.exists) throw httpError(409, 'this server was set up by someone else while you were paying');
+      if (!reuse.empty) throw httpError(409, 'that bot started running for another server while you were paying');
+      if (bg.exists || bo.exists) throw httpError(403, 'this server or account is blacklisted');
+      const expiresat = lifetime ? LIFETIME_THRESHOLD : unixNow() + plan.seconds;
+      writeNewLicense(tx, {
+        serverId: p.guildid,
+        ownerId: p.userid,
+        tokenenc: p.tokenenc,
+        botId: p.botid,
+        expiresat,
+        lifetime,
+        purchaseId: orderId,
+        categoryId: p.categoryid,
+        logChannelId: p.logchannelid,
+        staffRoleId: p.staffroleid,
+      });
+      return { expiresat };
+    }
+
+    const licSnap = await tx.get(licRef);
+    if (!licSnap.exists) throw httpError(409, 'this server no longer has a license');
+    const lic = normalize(p.guildid, licSnap.data());
+    const current = Number(lic.expiresat) || 0;
+    if (lic.lifetime === true || current >= LIFETIME_THRESHOLD) throw httpError(409, 'this server already has a lifetime license');
+    const expiresat = lifetime ? LIFETIME_THRESHOLD : Math.max(current, unixNow()) + plan.seconds;
+    tx.set(
+      licRef,
+      {
+        expiresat,
+        ...(lifetime ? { lifetime: true } : {}),
+        status: 'active',
+        renewalnoticefor: null,
+        expirynoticefor: null,
+        renewalnoticeforfailed: null,
+        expirynoticeforfailed: null,
+        updatedat: new Date(),
+      },
+      { merge: true }
+    );
+    return { expiresat, previousexpiresat: current };
+  }
+
+  // safe to run any number of times for one order: only the run that moves it out of pending does anything
+  async function fulfilOrder(orderId) {
+    const ref = purchases().doc(orderId);
+    const first = await ref.get();
+    if (!first.exists || first.data().status !== 'pending' || !first.data().sessionid) return;
+
+    const session = await stripe.getSession(first.data().sessionid);
+    if (session.payment_status !== 'paid') return;
+
+    const charge = session.payment_intent?.latest_charge;
+    const details = charge?.payment_method_details;
+    const paid = {
+      paidat: new Date(),
+      amount: session.amount_total,
+      currency: session.currency,
+      paymentintent: session.payment_intent?.id ?? null,
+      email: session.customer_details?.email ?? null,
+      payername: session.customer_details?.name ?? null,
+      country: session.customer_details?.address?.country ?? null,
+      method: details?.type ?? null,
+      card: details?.card ? `${details.card.brand} ${details.card.last4}` : null,
+      receipturl: charge?.receipt_url ?? null,
+      tokenenc: FieldValue.delete(),
+    };
+
+    try {
+      const order = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.data()?.status !== 'pending') return null;
+        const p = snap.data();
+        const applied = await applyPurchase(tx, orderId, p);
+        tx.update(ref, { ...paid, ...applied, status: 'fulfilled' });
+        return p;
+      });
+      if (!order) return;
+      const buyer = asUser(order.userid);
+      console.log(`[dashboard] order ${orderId} paid: ${order.kind} for guild ${order.guildid}`);
+      audit(buyer, 'purchase', `${order.kind} for ${order.guildid}, ${order.planname}`);
+      logAction(order.guildid, buyer, 'purchase', `bought ${order.planname}`);
+    } catch (err) {
+      if (!err.status) throw err;
+      console.warn(`[dashboard] order ${orderId} could not be delivered: ${err.message}`);
+      try {
+        await stripe.refund(paid.paymentintent, orderId);
+        await ref.update({ ...paid, status: 'refunded', error: err.message, refundedat: new Date(), refundedby: 'automatic' });
+      } catch (refundErr) {
+        console.error(`[dashboard] automatic refund failed for ${orderId}: ${refundErr.message}`);
+        await ref.update({ ...paid, status: 'failed', error: err.message });
+      }
+    }
+  }
+
+  async function expireOrder(orderId) {
+    const ref = purchases().doc(orderId);
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.data()?.status === 'pending') tx.update(ref, { status: 'expired', tokenenc: FieldValue.delete() });
+    });
+  }
+
+  // catches anything a missed webhook left behind, and makes sure an abandoned order does not keep its token
+  async function sweepOrders() {
+    const snap = await purchases().where('status', '==', 'pending').get();
+    for (const d of snap.docs) {
+      if (Date.now() - toMs(d.data().createdat) < ABANDONED_AFTER_MS) continue;
+      const session = d.data().sessionid ? await stripe.getSession(d.data().sessionid) : null;
+      if (session?.status === 'complete' && session.payment_status === 'unpaid') continue; // a bank payment still clearing
+      await fulfilOrder(d.id);
+      await expireOrder(d.id);
+    }
+  }
+  setInterval(() => {
+    if (stripe.enabled()) sweepOrders().catch((err) => console.warn(`[dashboard] order sweep failed: ${err.message}`));
+  }, 15 * 60 * 1000).unref();
+
+  // marks an order refunded. only one caller wins, so what it bought is only taken back once.
+  async function claimRefund(ref, by) {
+    return db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const p = snap.data();
+      if (!p || !['fulfilled', 'failed'].includes(p.status)) return null;
+      tx.update(ref, { status: 'refunded', refundedat: new Date(), refundedby: by });
+      return p;
+    });
+  }
+
+  // a refunded setup ends its license wherever it has since moved. a refunded extension takes its time back.
+  async function takeBack(orderId, p) {
+    if (p.status !== 'fulfilled') return;
+    if (p.kind === 'setup') {
+      const found = await db.collection('whitelist').where('purchaseid', '==', orderId).limit(1).get();
+      if (!found.empty) await endLicense(found.docs[0].id);
+      return;
+    }
+    const licRef = db.collection('whitelist').doc(p.guildid);
+    const licSnap = await licRef.get();
+    if (!licSnap.exists) return;
+    const plan = stripe.planFor(p.plan);
+    const update =
+      plan?.seconds === null
+        ? { expiresat: Number(p.previousexpiresat) || unixNow(), lifetime: false }
+        : { expiresat: Math.max(unixNow(), Number(licSnap.data().expiresat) - (plan?.seconds || 0)) };
+    await licRef.update({ ...update, updatedat: new Date() });
+  }
+
+  async function handleStripeEvent(req, res) {
+    if (!stripe.enabled()) return res.status(503).json({ error: 'purchases are switched off' });
+    let event;
+    try {
+      event = stripe.verifyWebhook(req.body, req.headers['stripe-signature']);
+    } catch (err) {
+      console.warn(`[dashboard] rejected a stripe webhook: ${err.message}`);
+      return res.status(400).json({ error: 'invalid signature' });
+    }
+
+    try {
+      const object = event.data?.object ?? {};
+      const orderId = object.metadata?.orderid;
+      if (['checkout.session.completed', 'checkout.session.async_payment_succeeded'].includes(event.type) && orderId) await fulfilOrder(orderId);
+      if (['checkout.session.expired', 'checkout.session.async_payment_failed'].includes(event.type) && orderId) await expireOrder(orderId);
+      if (event.type === 'charge.refunded' && object.refunded === true && object.payment_intent) {
+        // also covers a full refund made from the stripe dashboard
+        const found = await purchases().where('paymentintent', '==', object.payment_intent).limit(1).get();
+        if (!found.empty) {
+          const p = await claimRefund(found.docs[0].ref, 'stripe');
+          if (p) await takeBack(found.docs[0].id, p);
+        }
+      }
+      res.json({ received: true });
+    } catch (err) {
+      // a non-200 makes stripe send it again later
+      console.error(`[dashboard] stripe event ${event.type} failed: ${err.message}`);
+      res.status(500).json({ error: 'could not process that event' });
+    }
+  }
+
+  // the page polls this after stripe sends the customer back. checking stripe here means a slow webhook cannot hold up their bot.
+  app.get('/api/checkout/:id', auth, async (req, res) => {
+    const { id } = req.params;
+    if (!ORDER_ID.test(id)) return res.status(404).json({ error: 'that order was not found' });
+    try {
+      const ref = purchases().doc(id);
+      const first = await ref.get();
+      if (!first.exists || first.data().userid !== req.discord.user.id) return res.status(404).json({ error: 'that order was not found' });
+      if (first.data().status === 'pending') await fulfilOrder(id).catch((err) => console.warn(`[dashboard] order check failed: ${err.message}`));
+
+      const p = (await ref.get()).data();
+      const online = p.status === 'fulfilled' && clientFor(p.guildid)?.ws?.status === 0;
+      const lic = p.status === 'fulfilled' && !online ? (await db.collection('whitelist').doc(p.guildid).get()).data() : null;
+      res.json({
+        status: p.status,
+        kind: p.kind,
+        online,
+        lasterror: lic?.lasterror || null,
+        botName: p.botname,
+        serverName: p.servername,
+        expiresat: p.expiresat ?? null,
+        error: p.error ?? null,
+      });
+    } catch (err) {
+      console.error('[dashboard] order status failed:', err.message);
+      res.status(500).json({ error: 'could not check that order' });
+    }
+  });
+
+  app.get('/api/admin/purchases', auth, adminOnly, async (_req, res) => {
+    try {
+      const snap = await purchases().orderBy('createdat', 'desc').limit(500).get();
+      res.json({
+        purchases: snap.docs.map((d) => {
+          const { tokenenc, ...p } = d.data();
+          return { ...p, createdat: toMs(p.createdat), paidat: toMs(p.paidat), refundedat: toMs(p.refundedat) };
+        }),
+      });
+    } catch (err) {
+      console.error('[dashboard] purchases failed:', err.message);
+      res.status(500).json({ error: 'could not load purchases' });
+    }
+  });
+
+  // money leaves the account here, so only the primary admins from .env can do it
+  app.post('/api/admin/purchases/:id/refund', auth, primaryOnly, async (req, res) => {
+    const { id } = req.params;
+    if (!ORDER_ID.test(id)) return res.status(404).json({ error: 'that order was not found' });
+    if (!stripe.enabled()) return res.status(503).json({ error: 'stripe is not configured' });
+    try {
+      const ref = purchases().doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) return res.status(404).json({ error: 'that order was not found' });
+      const current = snap.data();
+      if (!['fulfilled', 'failed'].includes(current.status) || !current.paymentintent) return res.status(400).json({ error: 'that order cannot be refunded' });
+
+      try {
+        await stripe.refund(current.paymentintent, id);
+      } catch (err) {
+        console.error(`[dashboard] refund failed for ${id}: ${err.message}`);
+        return res.status(502).json({ error: 'stripe could not refund that payment' });
+      }
+
+      const p = await claimRefund(ref, req.discord.user.id);
+      if (p) await takeBack(id, p);
+      audit(req, 'purchase refunded', `order ${id}, ${current.kind} for ${current.guildid}`);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] refund failed:', err.message);
+      res.status(500).json({ error: 'the refund went through but the license could not be changed' });
+    }
+  });
 
   // bad request bodies and anything unexpected end here, so no error details ever reach the visitor
   app.use((err, _req, res, next) => {
