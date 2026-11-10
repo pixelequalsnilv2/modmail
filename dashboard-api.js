@@ -3357,19 +3357,59 @@ function startDashboardApi({ db, running, support = null, port }) {
   const ORDER_ID = /^[0-9a-f-]{36}$/;
   const ABANDONED_AFTER_MS = 2 * 60 * 60 * 1000; // stripe closes an unpaid checkout after an hour
   const checkoutLimited = makeLimiter(5, 60 * 1000);
+  // orders made with test keys cannot be refunded or read with live keys, and the other way round
+  const keyMode = () => (/^(sk|rk)_live_/.test(String(process.env.STRIPE_SECRET_KEY || '').trim()) ? 'live' : 'test');
+  const orderMode = (p) => {
+    if (p.livemode === true || String(p.sessionid || '').startsWith('cs_live_')) return 'live';
+    if (p.livemode === false || String(p.sessionid || '').startsWith('cs_test_')) return 'test';
+    return null;
+  };
+  const otherMode = (p) => orderMode(p) !== null && orderMode(p) !== keyMode();
+  const modeError = (p) => `this was a ${orderMode(p)} payment, so it can only be handled in stripe's ${orderMode(p)} mode`;
   const asUser = (id) => ({ discord: { user: { id } } });
   const toMs = (v) => (v?.toMillis ? v.toMillis() : v ? new Date(v).getTime() : null);
 
   function readChoice(body) {
     const plan = stripe.planFor(body?.plan);
-    const currency = String(body?.currency ?? '');
+    const currency = String(body?.currency ?? 'gbp');
     if (!plan) throw httpError(400, 'choose a plan');
     if (!stripe.CURRENCIES.includes(currency)) throw httpError(400, 'choose a currency');
     return { planId: String(body.plan), plan, currency };
   }
 
+  /* discount codes: discounts/{CODE} { code, type: percent | amount, value (percent, or pence), maxuses (0 = no limit),
+     uses, expiresat (unix seconds or null), plans ([] = every plan), onceperuser, active, createdby, createdat } */
+  const DISCOUNT_CODE = /^[A-Z0-9]{3,24}$/;
+  const MIN_CHARGE = 30; // stripe's smallest card payment in pence
+  const discountRef = (code) => db.collection('discounts').doc(code);
+  const normalizeCode = (v) => String(v ?? '').trim().toUpperCase();
+
+  // the price for a plan with an optional code. every amount comes from this server, never the browser.
+  async function priceWith(planId, plan, rawCode, userId = null) {
+    const full = plan.gbp;
+    const code = normalizeCode(rawCode);
+    if (!code) return { amount: full, fullamount: full, discountcode: null, discountoff: 0 };
+    const invalid = httpError(400, 'that discount code is not valid');
+    if (!DISCOUNT_CODE.test(code)) throw invalid;
+    const snap = await discountRef(code).get();
+    const d = snap.data();
+    if (!snap.exists || !d.active) throw invalid;
+    if (d.expiresat && d.expiresat <= unixNow()) throw httpError(400, 'that discount code has expired');
+    if (d.maxuses && (d.uses || 0) >= d.maxuses) throw httpError(400, 'that discount code has been used up');
+    if (d.plans?.length && !d.plans.includes(planId)) throw httpError(400, `that discount code does not work on the ${plan.name} plan`);
+    if (userId && d.onceperuser) {
+      const mine = await purchases().where('userid', '==', userId).get();
+      if (mine.docs.some((x) => x.data().discountcode === code && ['fulfilled', 'disputed'].includes(x.data().status))) {
+        throw httpError(400, 'you have already used that discount code');
+      }
+    }
+    const off = d.type === 'percent' ? Math.round((full * d.value) / 100) : d.value;
+    const amount = Math.max(MIN_CHARGE, full - off);
+    return { amount, fullamount: full, discountcode: code, discountoff: full - amount };
+  }
+
   // saves the order, then opens a stripe checkout for it
-  async function startCheckout(res, { planId, plan, currency }, user, order, description) {
+  async function startCheckout(res, { planId, plan, currency }, price, user, order, description) {
     const orderId = crypto.randomUUID();
     const ref = purchases().doc(orderId);
     await ref.set({
@@ -3378,7 +3418,10 @@ function startDashboardApi({ db, running, support = null, port }) {
       status: 'pending',
       plan: planId,
       planname: plan.name,
-      amount: plan[currency],
+      amount: price.amount,
+      fullamount: price.fullamount,
+      discountcode: price.discountcode,
+      discountoff: price.discountoff,
       currency,
       userid: user.id,
       username: user.username,
@@ -3388,11 +3431,12 @@ function startDashboardApi({ db, running, support = null, port }) {
       const session = await stripe.createSession({
         orderId,
         plan,
+        amount: price.amount,
         currency,
-        description,
+        description: price.discountcode ? `${description}, code ${price.discountcode}` : description,
         successUrl: `${SITE_URL}/?checkout=${orderId}`,
         cancelUrl: `${SITE_URL}/`,
-        metadata: { guildid: order.guildid, userid: user.id },
+        metadata: { guildid: order.guildid, userid: user.id, ...(price.discountcode ? { discountcode: price.discountcode } : {}) },
       });
       await ref.update({ sessionid: session.id });
       res.json({ url: session.url });
@@ -3420,8 +3464,25 @@ function startDashboardApi({ db, running, support = null, port }) {
   app.get('/api/checkout/plans', (_req, res) => {
     res.json({
       enabled: stripe.enabled(),
-      plans: Object.entries(stripe.PLANS).map(([id, p]) => ({ id, name: p.name, seconds: p.seconds, gbp: p.gbp, usd: p.usd })),
+      plans: Object.entries(stripe.PLANS).map(([id, p]) => ({ id, name: p.name, seconds: p.seconds, gbp: p.gbp })),
     });
+  });
+
+  // a preview for the plan screen, which can be used before logging in. checkout checks the code again.
+  const discountLookupLimited = makeLimiter(20, 60 * 1000);
+  app.get('/api/checkout/discount', async (req, res) => {
+    if (discountLookupLimited(clientIp(req))) return res.status(429).json({ error: 'too many attempts, wait a minute and try again' });
+    const plan = stripe.planFor(req.query.plan);
+    if (!plan) return res.status(400).json({ error: 'choose a plan first' });
+    if (!normalizeCode(req.query.code)) return res.status(400).json({ error: 'enter a discount code' });
+    try {
+      const price = await priceWith(String(req.query.plan), plan, req.query.code);
+      res.json({ code: price.discountcode, amount: price.amount, fullamount: price.fullamount, off: price.discountoff });
+    } catch (err) {
+      if (err.status) return res.status(err.status).json({ error: err.message });
+      console.error('[dashboard] discount check failed:', err.message);
+      res.status(500).json({ error: 'could not check that code' });
+    }
   });
 
   app.post(
@@ -3430,10 +3491,12 @@ function startDashboardApi({ db, running, support = null, port }) {
     checkoutRoute('could not start the payment', async (req, res) => {
       const choice = readChoice(req.body);
       const { user } = req.discord;
+      const price = await priceWith(choice.planId, choice.plan, req.body?.discountCode, user.id);
       const { serverId, token, categoryId, logChannelId, staffRoleId, guild, me } = await checkSetup(req.body, req.discord);
       await startCheckout(
         res,
         choice,
+        price,
         user,
         {
           kind: 'setup',
@@ -3471,7 +3534,8 @@ function startDashboardApi({ db, running, support = null, port }) {
       if (bg.exists || bo.exists || lic.status === 'blacklisted') throw httpError(403, 'this server is blacklisted');
 
       const name = guild?.name ?? serverId;
-      await startCheckout(res, choice, user, { kind: 'extend', guildid: serverId, servername: name, botid: lic.botid || null, botname: null }, `more time for ${name}`);
+      const price = await priceWith(choice.planId, choice.plan, req.body?.discountCode, user.id);
+      await startCheckout(res, choice, price, user, { kind: 'extend', guildid: serverId, servername: name, botid: lic.botid || null, botname: null }, `more time for ${name}`);
     })
   );
 
@@ -3554,6 +3618,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       method: details?.type ?? null,
       card: details?.card ? `${details.card.brand} ${details.card.last4}` : null,
       receipturl: charge?.receipt_url ?? null,
+      livemode: session.livemode ?? null,
       tokenenc: FieldValue.delete(),
     };
 
@@ -3573,6 +3638,7 @@ function startDashboardApi({ db, running, support = null, port }) {
         return p;
       });
       if (!order) return;
+      if (order.discountcode) await discountRef(order.discountcode).update({ uses: FieldValue.increment(1) }).catch(() => null);
       const buyer = asUser(order.userid);
       console.log(`[dashboard] order ${orderId} paid: ${order.kind} for guild ${order.guildid}`);
       audit(buyer, 'purchase', `${order.kind} for ${order.guildid}, ${order.planname}`);
@@ -3603,10 +3669,20 @@ function startDashboardApi({ db, running, support = null, port }) {
     const snap = await purchases().where('status', '==', 'pending').get();
     for (const d of snap.docs) {
       if (Date.now() - toMs(d.data().createdat) < ABANDONED_AFTER_MS) continue;
-      const session = d.data().sessionid ? await stripe.getSession(d.data().sessionid) : null;
-      if (session?.status === 'complete' && session.payment_status === 'unpaid') continue; // a bank payment still clearing
-      await fulfilOrder(d.id);
-      await expireOrder(d.id);
+      try {
+        // an order from the other mode cannot be looked up any more, so all that is left is wiping its token
+        if (otherMode(d.data())) {
+          await expireOrder(d.id);
+          continue;
+        }
+        const session = d.data().sessionid ? await stripe.getSession(d.data().sessionid) : null;
+        if (session?.status === 'complete' && session.payment_status === 'unpaid') continue; // a bank payment still clearing
+        await fulfilOrder(d.id);
+        await expireOrder(d.id);
+      } catch (err) {
+        if (err.code === 'resource_missing') await expireOrder(d.id);
+        else console.warn(`[dashboard] order sweep skipped ${d.id}: ${err.message}`);
+      }
     }
   }
   setInterval(() => {
@@ -3765,7 +3841,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       res.json({
         purchases: snap.docs.map((d) => {
           const { tokenenc, ...p } = d.data();
-          return { ...p, createdat: toMs(p.createdat), paidat: toMs(p.paidat), refundedat: toMs(p.refundedat), disputedat: toMs(p.disputedat) };
+          return { ...p, test: orderMode(p) === 'test', createdat: toMs(p.createdat), paidat: toMs(p.paidat), refundedat: toMs(p.refundedat), disputedat: toMs(p.disputedat) };
         }),
       });
     } catch (err) {
@@ -3785,6 +3861,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       if (!snap.exists) return res.status(404).json({ error: 'that order was not found' });
       const current = snap.data();
       if (!['fulfilled', 'failed'].includes(current.status) || !current.paymentintent) return res.status(400).json({ error: 'that order cannot be refunded' });
+      if (otherMode(current)) return res.status(400).json({ error: modeError(current) });
 
       try {
         await stripe.refund(current.paymentintent, id);
@@ -3800,6 +3877,78 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] refund failed:', err.message);
       res.status(500).json({ error: 'the refund went through but the license could not be changed' });
+    }
+  });
+
+  /* ---------------- discount codes (owner panel) ---------------- */
+
+  const discountView = (d) => ({ ...d, uses: d.uses || 0, createdat: toMs(d.createdat) });
+
+  app.get('/api/admin/discounts', auth, adminOnly, async (_req, res) => {
+    try {
+      const snap = await db.collection('discounts').get();
+      res.json({ discounts: snap.docs.map((d) => discountView(d.data())).sort((a, b) => (b.createdat || 0) - (a.createdat || 0)) });
+    } catch (err) {
+      console.error('[dashboard] discounts failed:', err.message);
+      res.status(500).json({ error: 'could not load discount codes' });
+    }
+  });
+
+  // these change what customers pay, so only the primary admins from .env can make or change them
+  app.post('/api/admin/discounts', auth, primaryOnly, async (req, res) => {
+    const b = req.body || {};
+    const bad = (msg) => res.status(400).json({ error: msg });
+    const code = normalizeCode(b.code);
+    const value = Number(b.value);
+    const maxuses = Number(b.maxuses ?? 0);
+    const expiresat = b.expiresat === null || b.expiresat === undefined || b.expiresat === '' ? null : Number(b.expiresat);
+    const plans = Array.isArray(b.plans) ? [...new Set(b.plans.map(String))] : [];
+
+    if (!DISCOUNT_CODE.test(code)) return bad('codes are 3 to 24 letters and numbers');
+    if (!['percent', 'amount'].includes(b.type)) return bad('choose % off or £ off');
+    if (b.type === 'percent' && !(Number.isInteger(value) && value >= 1 && value <= 100)) return bad('percent off must be a whole number from 1 to 100');
+    if (b.type === 'amount' && !(Number.isInteger(value) && value >= 1 && value <= 100000)) return bad('enter an amount off in pence');
+    if (!Number.isInteger(maxuses) || maxuses < 0 || maxuses > 1000000) return bad('max uses must be a whole number');
+    if (expiresat !== null && !(Number.isInteger(expiresat) && expiresat > unixNow() && expiresat < 1e11)) return bad('the expiry must be in the future');
+    if (plans.some((id) => !stripe.planFor(id))) return bad('unknown plan');
+
+    try {
+      const ref = discountRef(code);
+      if ((await ref.get()).exists) return res.status(409).json({ error: 'that code already exists' });
+      await ref.set({ code, type: b.type, value, maxuses, uses: 0, expiresat, plans, onceperuser: b.onceperuser === true, active: true, createdby: req.discord.user.id, createdat: new Date() });
+      audit(req, 'discount created', `${code}, ${b.type === 'percent' ? `${value}%` : `${value}p`} off`);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] discount create failed:', err.message);
+      res.status(500).json({ error: 'could not create that code' });
+    }
+  });
+
+  app.post('/api/admin/discounts/:code/active', auth, primaryOnly, async (req, res) => {
+    const code = normalizeCode(req.params.code);
+    if (!DISCOUNT_CODE.test(code)) return res.status(404).json({ error: 'that code was not found' });
+    try {
+      const ref = discountRef(code);
+      if (!(await ref.get()).exists) return res.status(404).json({ error: 'that code was not found' });
+      await ref.update({ active: req.body?.active === true });
+      audit(req, req.body?.active === true ? 'discount turned on' : 'discount turned off', code);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] discount change failed:', err.message);
+      res.status(500).json({ error: 'could not change that code' });
+    }
+  });
+
+  app.delete('/api/admin/discounts/:code', auth, primaryOnly, async (req, res) => {
+    const code = normalizeCode(req.params.code);
+    if (!DISCOUNT_CODE.test(code)) return res.status(404).json({ error: 'that code was not found' });
+    try {
+      await discountRef(code).delete();
+      audit(req, 'discount deleted', code);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[dashboard] discount delete failed:', err.message);
+      res.status(500).json({ error: 'could not delete that code' });
     }
   });
 
@@ -4005,6 +4154,7 @@ function startDashboardApi({ db, running, support = null, port }) {
     try {
       const snap = await purchases().doc(id).get();
       if (!snap.exists || !snap.data().disputeid) return res.status(400).json({ error: 'that order has no dispute' });
+      if (otherMode(snap.data())) return res.status(400).json({ error: modeError(snap.data()) });
 
       let gathered;
       try {

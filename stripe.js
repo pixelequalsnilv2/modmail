@@ -11,12 +11,12 @@ const SIGNATURE_TOLERANCE = 300;
 
 // prices are in pence and cents. change them here, the website reads them from the api.
 const PLANS = {
-  '7d': { name: '7 days', seconds: 7 * DAY, gbp: 299, usd: 400 },
-  '30d': { name: '30 days', seconds: 30 * DAY, gbp: 699, usd: 934 },
-  '3m': { name: '3 months', seconds: 90 * DAY, gbp: 1599, usd: 2137 },
-  lifetime: { name: 'lifetime', seconds: null, gbp: 3099, usd: 4143 },
+  '7d': { name: '7 days', seconds: 7 * DAY, gbp: 299 },
+  '30d': { name: '30 days', seconds: 30 * DAY, gbp: 699 },
+  '3m': { name: '3 months', seconds: 90 * DAY, gbp: 1599 },
+  lifetime: { name: 'lifetime', seconds: null, gbp: 3099 },
 };
-const CURRENCIES = ['gbp', 'usd'];
+const CURRENCIES = ['gbp'];
 
 const planFor = (id) => (Object.hasOwn(PLANS, String(id)) ? PLANS[id] : null);
 const secretKey = () => (process.env.STRIPE_SECRET_KEY || '').trim();
@@ -50,7 +50,7 @@ async function request(method, path, params, idempotencyKey) {
   return data;
 }
 
-function createSession({ orderId, plan, currency, description, successUrl, cancelUrl, metadata }) {
+function createSession({ orderId, plan, amount, currency, description, successUrl, cancelUrl, metadata }) {
   return request(
     'POST',
     '/checkout/sessions',
@@ -65,7 +65,7 @@ function createSession({ orderId, plan, currency, description, successUrl, cance
           quantity: 1,
           price_data: {
             currency,
-            unit_amount: plan[currency],
+            unit_amount: amount,
             product_data: { name: `modmail ${plan.name}`, description },
           },
         },
