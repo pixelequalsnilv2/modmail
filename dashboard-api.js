@@ -331,12 +331,12 @@ function startDashboardApi({ db, running, support = null, port }) {
 
     const licenses = new Map();
 
-    if (manageable.length > 0) {
-      const snaps = await db.getAll(...manageable.map((id) => db.collection('whitelist').doc(id)));
-      snaps.forEach((s) => s.exists && licenses.set(s.id, normalize(s.id, s.data())));
-    }
-
-    const owned = await db.collection('whitelist').where('ownerid', '==', user.id).get();
+    // the servers they manage and the licenses they own are looked up together
+    const [managed, owned] = await Promise.all([
+      manageable.length > 0 ? db.getAll(...manageable.map((id) => db.collection('whitelist').doc(id))) : [],
+      db.collection('whitelist').where('ownerid', '==', user.id).get(),
+    ]);
+    managed.forEach((s) => s.exists && licenses.set(s.id, normalize(s.id, s.data())));
     owned.forEach((s) => licenses.set(s.id, normalize(s.id, s.data())));
 
     // the main server behaves like a whitelisted one for the people who manage it (and panel admins)

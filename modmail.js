@@ -239,7 +239,20 @@ async function extractmessagecontent(message, stripCommand = false) {
 
 // stats/public_metrics is one doc shared by every server, so it holds totals across all of them.
 // count() reads one index entry per 1000 matches instead of downloading every doc.
-async function updatePublicStats(db) {
+// calls are coalesced: a burst of tickets opening and closing is counted once, a few seconds later.
+let statstimer = null;
+let statsdb = null;
+function updatePublicStats(db) {
+  statsdb = db;
+  if (statstimer) return;
+  statstimer = setTimeout(() => {
+    statstimer = null;
+    writepublicstats(statsdb);
+  }, 3000);
+  statstimer.unref?.();
+}
+
+async function writepublicstats(db) {
   try {
     const [ticketAgg, whitelistAgg] = await Promise.all([
       db.collection('tickets').where('status', '==', 'open').count().get(),
@@ -329,16 +342,78 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   let autoclosetimer = null;
   let stopped = false;
 
+  // settings, blocks, shortcut titles and saved messages are kept in memory and updated by firestore listeners,
+  // so the busy paths never wait on a read and dashboard edits apply at once. until a listener has delivered
+  // its first snapshot, or if it fails, the old read-with-a-short-cache path is used instead.
+  const live = { settings: false, blocks: false, titles: false, messages: false };
+  const unsubscribes = [];
   let settingsCache = null;
   let settingsCacheAt = 0;
-
-  // shortcut name -> target. every staff message in a ticket checks its first word against this,
-  // so it is one query per 30 seconds instead of one read per message. dashboard edits show up within 30s.
-  let titlesCache = null;
+  const blockedusers = new Set(); // user ids blocked from modmail in this server
+  let titlesCache = null; // shortcut name -> target
   let titlesCacheAt = 0;
+  let messagesCache = null; // saved message name -> its doc
+
+  const shapesettings = (data) => ({
+    ...defaultsettings,
+    ...data,
+    staffroles: data.staffroles || [],
+    colors: { ...defaultsettings.colors, ...(data.colors || {}) },
+  });
+
+  function watch(name, query, onsnapshot) {
+    unsubscribes.push(
+      query.onSnapshot(
+        (snap) => {
+          onsnapshot(snap);
+          live[name] = true;
+        },
+        (err) => {
+          live[name] = false;
+          console.warn(`[${guildId}] ${name} listener failed, falling back to reads: ${err.message}`);
+        }
+      )
+    );
+  }
+
+  function watchdata() {
+    const settingsRef = db.collection('settings').doc(guildId);
+    watch('settings', settingsRef, (doc) => {
+      if (doc.exists) {
+        settingsCache = shapesettings(doc.data());
+        settingsCacheAt = Date.now();
+      } else {
+        settingsRef.set(defaultsettings).catch(() => null); // the next snapshot carries the defaults
+      }
+    });
+    watch('blocks', db.collection('blocks').where('guildid', '==', guildId), (snap) => {
+      blockedusers.clear();
+      snap.forEach((d) => blockedusers.add(String(d.data().userid || d.id.slice(guildId.length + 1))));
+    });
+    watch('titles', db.collection('titles').where('guildid', '==', guildId), (snap) => {
+      titlesCache = new Map(snap.docs.map((d) => [d.id.slice(guildId.length + 1), d.data().target]));
+      titlesCacheAt = Date.now();
+    });
+    watch('messages', db.collection('messages').where('guildid', '==', guildId), (snap) => {
+      messagesCache = new Map(snap.docs.map((d) => [d.id.slice(guildId.length + 1), d.data()]));
+    });
+  }
+
+  // tickets open from before a restart, so the first dm after one needs no lookup
+  async function warmtickets() {
+    try {
+      const snap = await db.collection('tickets').where('guildid', '==', guildId).where('status', '==', 'open').get();
+      snap.forEach((d) => {
+        const userId = String(d.data().userid || '');
+        if (userId && !activetickets.has(userId)) activetickets.set(userId, d.id);
+      });
+    } catch (err) {
+      console.warn(`[${guildId}] could not preload open tickets: ${err.message}`);
+    }
+  }
 
   async function gettitles() {
-    if (titlesCache && Date.now() - titlesCacheAt < 30000) return titlesCache;
+    if (titlesCache && (live.titles || Date.now() - titlesCacheAt < 30000)) return titlesCache;
     const snap = await db.collection('titles').where('guildid', '==', guildId).get();
     titlesCache = new Map(snap.docs.map((d) => [d.id.slice(guildId.length + 1), d.data().target]));
     titlesCacheAt = Date.now();
@@ -346,18 +421,12 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   }
 
   async function getsettings() {
-    if (settingsCache && Date.now() - settingsCacheAt < 30000) return settingsCache;
+    if (settingsCache && (live.settings || Date.now() - settingsCacheAt < 30000)) return settingsCache;
     const ref = db.collection('settings').doc(guildId);
     const doc = await ref.get();
     let result;
     if (doc.exists) {
-      const data = doc.data();
-      result = {
-        ...defaultsettings,
-        ...data,
-        staffroles: data.staffroles || [],
-        colors: { ...defaultsettings.colors, ...(data.colors || {}) },
-      };
+      result = shapesettings(doc.data());
     } else {
       await ref.set(defaultsettings);
       result = defaultsettings;
@@ -370,6 +439,23 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   async function savesettings(patch) {
     await db.collection('settings').doc(guildId).set(patch, { merge: true });
     settingsCache = null;
+  }
+
+  async function isblocked(userId) {
+    if (live.blocks) return blockedusers.has(String(userId));
+    return (await db.collection('blocks').doc(`${guildId}_${userId}`).get()).exists;
+  }
+
+  async function getsavedmessage(name) {
+    if (live.messages && messagesCache) return messagesCache.get(name) ?? null;
+    const doc = await db.collection('messages').doc(`${guildId}_${name}`).get();
+    return doc.exists ? doc.data() : null;
+  }
+
+  async function savedmessagenames() {
+    if (live.messages && messagesCache) return [...messagesCache.keys()].sort();
+    const snap = await db.collection('messages').where('guildid', '==', guildId).get();
+    return snap.docs.map((d) => d.id.slice(guildId.length + 1)).sort();
   }
 
   const info = (message, settings, title, desc) =>
@@ -448,42 +534,34 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     return null;
   }
 
-  async function createTicketForUser(guild, user, settings) {
+  async function createTicketForUser(guild, user, settings, knownMember = null) {
     if (!settings.modcategoryid) return null;
 
-    const pastAgg = await db
-      .collection('tickets')
-      .where('userid', '==', user.id)
-      .where('guildid', '==', guildId)
-      .count()
-      .get();
-    const ticketCount = pastAgg.data().count;
-
-    const member = await guild.members.fetch(user.id).catch(() => null);
+    // the past ticket count, the member and the new channel do not depend on each other, so they are fetched together
+    const [ticketCount, member, modchannel] = await Promise.all([
+      db
+        .collection('tickets')
+        .where('userid', '==', user.id)
+        .where('guildid', '==', guildId)
+        .count()
+        .get()
+        .then((agg) => agg.data().count)
+        .catch(() => 0),
+      knownMember ?? guild.members.fetch(user.id).catch(() => null),
+      guild.channels.create({
+        name: `${user.username.toLowerCase()}`,
+        type: ChannelType.GuildText,
+        parent: settings.modcategoryid,
+        topic: `modmail ticket | user: ${user.tag.toLowerCase()} (${user.id})`,
+      }),
+    ]);
     const discordJoinedUnix = Math.floor(user.createdTimestamp / 1000);
     const serverJoinedUnix = member ? Math.floor(member.joinedTimestamp / 1000) : null;
     const userRoles = member
       ? member.roles.cache.filter((r) => r.id !== guild.id).map((r) => `<@&${r.id}>`).join(', ') || 'none'
       : 'none';
 
-    const modchannel = await guild.channels.create({
-      name: `${user.username.toLowerCase()}`,
-      type: ChannelType.GuildText,
-      parent: settings.modcategoryid,
-      topic: `modmail ticket | user: ${user.tag.toLowerCase()} (${user.id})`,
-    });
-
     activetickets.set(user.id, modchannel.id);
-
-    await db.collection('tickets').doc(modchannel.id).set({
-      userid: user.id,
-      guildid: guildId,
-      createdat: new Date(),
-      status: 'open',
-      subscribers: [],
-    });
-
-    updatePublicStats(db);
 
     const creationSentence =
       `<@${user.id}> joined discord <t:${discordJoinedUnix}:R>, ` +
@@ -499,10 +577,22 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       .setTimestamp();
 
     const staffPing = (settings.staffroles || []).map((id) => `<@&${id}>`).join(' ');
-    await modchannel.send({ content: staffPing.length > 0 ? staffPing : undefined, embeds: [creationEmbed] });
-
     const openEmbed = buildstandardembed(client.user, settings.openmessage, settings.colors.alert);
-    await user.send({ embeds: [openEmbed] }).catch(() => null);
+
+    // the ticket record, the staff card and the user's confirmation go out together. the card is awaited here
+    // so the user's own message, which is relayed next, lands below it.
+    await Promise.all([
+      db.collection('tickets').doc(modchannel.id).set({
+        userid: user.id,
+        guildid: guildId,
+        createdat: new Date(),
+        status: 'open',
+        subscribers: [],
+      }),
+      modchannel.send({ content: staffPing.length > 0 ? staffPing : undefined, embeds: [creationEmbed] }),
+      user.send({ embeds: [openEmbed] }).catch(() => null),
+    ]);
+    updatePublicStats(db);
 
     return modchannel;
   }
@@ -535,14 +625,22 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   async function sendstaffmessage(message, targetuser, member, settings, text, attachmentUrl, { anonymous, deleteSource, files = [] }) {
     const roleName = gethighestpermissionrole(member);
     const sender = anonymous ? anonsender(settings, message.guild) : message.author;
-    const dmSent = await sendreplytouser(targetuser, sender, text, attachmentUrl, settings.colors.mod, anonymous ? null : roleName, files);
-    if (!dmSent) return null;
-
     const mirrored = buildstandardembed(message.author, text, settings.colors.mod, anonymous ? 'anonymous' : roleName, attachmentUrl);
-    // the source goes last, because deleting it can break the links its files are copied from
-    const ticketMsg = await sendwithfiles(message.channel, { embeds: [mirrored] }, files);
-    if (deleteSource) await message.delete().catch(() => null);
+
+    // the dm and its mirror are sent at the same time. a mirror whose dm failed is taken down again, so staff
+    // never see a reply the user did not get.
+    const [dmSent, ticketMsg] = await Promise.all([
+      sendreplytouser(targetuser, sender, text, attachmentUrl, settings.colors.mod, anonymous ? null : roleName, files),
+      sendwithfiles(message.channel, { embeds: [mirrored] }, files),
+    ]);
+    if (!dmSent) {
+      await ticketMsg.delete().catch(() => null);
+      return null;
+    }
+
+    // the source is only deleted now, because its files were copied from it by the two sends above
     await Promise.all([
+      deleteSource ? message.delete().catch(() => null) : null,
       recordMessageMapping(ticketMsg.id, dmSent.id, targetuser.id, message.channel.id, anonymous),
       recordstaffreply(message.channel.id, message.author.id),
     ]);
@@ -726,8 +824,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   async function handleDM(message, { confirmed = false } = {}) {
     const settings = await getsettings();
 
-    const blockDoc = await db.collection('blocks').doc(`${guildId}_${message.author.id}`).get();
-    if (blockDoc.exists) {
+    if (await isblocked(message.author.id)) {
       const blockEmbed = buildstandardembed(client.user, settings.blockmessage, settings.colors.alert);
       return message.channel.send({ embeds: [blockEmbed] });
     }
@@ -751,14 +848,16 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     if (!guild) return message.channel.send('modmail is currently unavailable.');
 
     const opened = await withticketlock(message.author.id, async () => {
+      // the member is only needed for a new ticket, so it is fetched beside the lookup when no ticket is known
+      const memberFetch = activetickets.has(message.author.id) ? null : guild.members.fetch(message.author.id).catch(() => null);
       const existing = await findOpenTicketChannel(guild, message.author.id);
       if (existing) return { channel: existing };
-      const member = await guild.members.fetch(message.author.id).catch(() => null);
+      const member = await (memberFetch ?? guild.members.fetch(message.author.id).catch(() => null));
       if (!member) return { notMember: true };
       const refused = ticketgate(message.author, member, settings);
       if (refused) return { refused };
       if (settings.confirmticket === 'on' && !confirmed) return { confirm: true };
-      return { channel: await createTicketForUser(guild, message.author, settings) };
+      return { channel: await createTicketForUser(guild, message.author, settings, member), fresh: true };
     });
     if (opened.notMember) return message.channel.send('you must be a member of the server to open a ticket.');
     if (opened.refused) {
@@ -779,8 +878,9 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       });
     }
 
-    // start the subscriber lookup now so it runs while the message content is read. a failed read just means no pings.
-    const ticketDocRead = db.collection('tickets').doc(modchannel.id).get().catch(() => null);
+    // start the subscriber lookup now so it runs while the message content is read. a failed read just means no pings,
+    // and a ticket created a moment ago cannot have any yet.
+    const ticketDocRead = opened.fresh ? null : db.collection('tickets').doc(modchannel.id).get().catch(() => null);
     const { content: finalContent, imageUrl: finalImageUrl, files: finalFiles } = await extractmessagecontent(message);
 
     if (!finalContent && !finalImageUrl && finalFiles.length === 0) {
@@ -1328,13 +1428,13 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     }
 
     if (command === 'messages' || command === 'listmessages') {
-      const snap = await db.collection('messages').where('guildid', '==', guildId).get();
-      if (snap.empty) {
+      const names = await savedmessagenames();
+      if (names.length === 0) {
         await usage('messages', 'no custom messages currently saved.');
         return true;
       }
 
-      const allMessages = snap.docs.map((d) => `• **${d.id.replace(`${guildId}_`, '')}**`);
+      const allMessages = names.map((name) => `• **${name}**`);
 
       const pageSize = 15;
       const totalPages = Math.ceil(allMessages.length / pageSize);
@@ -1509,10 +1609,10 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       const name = args[0]?.toLowerCase();
       if (!name) return usage('viewmessage error', `usage: \`${p}viewmessage <message_name>\``);
 
-      const msgDoc = await db.collection('messages').doc(`${guildId}_${name}`).get();
-      if (!msgDoc.exists) return usage('viewmessage error', `message **${name}** does not exist.`);
+      const saved = await getsavedmessage(name);
+      if (!saved) return usage('viewmessage error', `message **${name}** does not exist.`);
 
-      let template = msgDoc.data().instruction;
+      let template = saved.instruction;
 
       template = template.replace(/-role\s+\d{17,19}/gi, '');
       template = template.replace(/-removerole\s+\d{17,19}/gi, '');
@@ -1619,10 +1719,10 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     if (command === 'as' || command === 'a' || command === 'anon') {
       const name = args[0]?.toLowerCase();
       if (!name) return usage('anonymous error', `usage: \`${p}as <message_name>\``);
-      const msgDoc = await db.collection('messages').doc(`${guildId}_${name}`).get();
-      if (!msgDoc.exists) return usage('anonymous error', `message **${name}** does not exist.`);
+      const saved = await getsavedmessage(name);
+      if (!saved) return usage('anonymous error', `message **${name}** does not exist.`);
       await message.delete().catch(() => null);
-      await handlemessageexecution(message, targetuser, msgDoc.data().instruction, settings, member, true);
+      await handlemessageexecution(message, targetuser, saved.instruction, settings, member, true);
       return true;
     }
 
@@ -1646,11 +1746,11 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
     let executedAny = false;
     for (const candidate of [command, ...args]) {
-      const msgDoc = await db.collection('messages').doc(`${guildId}_${candidate.toLowerCase()}`).get();
-      if (msgDoc.exists) {
+      const saved = await getsavedmessage(candidate.toLowerCase());
+      if (saved) {
         if (!executedAny) await message.delete().catch(() => null);
         executedAny = true;
-        await handlemessageexecution(message, targetuser, msgDoc.data().instruction, settings, member);
+        await handlemessageexecution(message, targetuser, saved.instruction, settings, member);
       }
     }
     return executedAny;
@@ -1766,16 +1866,18 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     }
   }
 
-  async function generatetranscript(channel, targetUser, messages, settings) {
+  // extra.delivered and extra.ticketinfo are promises the caller may have started early; either is fetched here when missing
+  async function generatetranscript(channel, targetUser, messages, settings, extra = {}) {
     const defaultAvatar = 'https://cdn.discordapp.com/embed/avatars/0.png';
     const messageHistory = [];
     // a record is only saved once a message has crossed between the user and staff. if this cannot be read, no labels are saved.
-    const delivered = await db
-      .collection('messagerecord')
-      .where('channelid', '==', channel.id)
-      .get()
-      .then((snap) => new Set(snap.docs.map((d) => d.id)))
-      .catch(() => null);
+    const delivered = await (extra.delivered ??
+      db
+        .collection('messagerecord')
+        .where('channelid', '==', channel.id)
+        .get()
+        .then((snap) => new Set(snap.docs.map((d) => d.id)))
+        .catch(() => null));
 
     for (const msg of messages) {
       if (isnotemessage(msg, settings.prefix, client.user.id)) continue;
@@ -1844,16 +1946,12 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     }
 
     // awaited so the caller knows the transcript is safe before the channel is deleted
-    await generateAndUploadMDX(channel.id, targetUser, messageHistory);
+    await generateAndUploadMDX(channel.id, targetUser, messageHistory, extra.ticketinfo);
     return channel.id;
   }
 
-  async function generateAndUploadMDX(ticketId, user, messageHistory) {
-    if (!octokit) {
-      console.warn(`[${guildId}] [transcript] GITHUB_TOKEN not set, skipping upload`);
-      return;
-    }
-
+  // the past ticket count and creation date shown at the top of a transcript. a failed read just leaves the defaults.
+  async function ticketinfofor(ticketId, user) {
     let ticketCount = 0;
     let creationDate = new Date().toUTCString();
     try {
@@ -1866,6 +1964,16 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     } catch (err) {
       console.error(`[${guildId}] [transcript] error fetching ticket info:`, err.message);
     }
+    return { ticketCount, creationDate };
+  }
+
+  async function generateAndUploadMDX(ticketId, user, messageHistory, ticketinfo = null) {
+    if (!octokit) {
+      console.warn(`[${guildId}] [transcript] GITHUB_TOKEN not set, skipping upload`);
+      return;
+    }
+
+    const { ticketCount, creationDate } = await (ticketinfo ?? ticketinfofor(ticketId, user));
 
     let mdxContent = `<div className="text-xs text-[#949ba4] mb-4 space-y-1">
   <div><strong>user id:</strong> <code className="bg-[#1e1f22] px-1.5 py-0.5 rounded text-[#e0e1e5]">${user.id}</code></div>
@@ -1904,27 +2012,25 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
     // every server commits to the same repo, so tickets closing together can conflict: retry before giving up
     const filePath = `logs/${ticketId}.mdx`;
+    const target = { owner: process.env.GITHUB_OWNER, repo: process.env.GITHUB_REPO, path: filePath };
+    const commit = (sha) =>
+      octokit.rest.repos.createOrUpdateFileContents({
+        ...target,
+        message: `docs: upload transcript for ticket #${ticketId}`,
+        content: Buffer.from(mdxContent).toString('base64'),
+        sha,
+      });
     const maxAttempts = 3;
     for (let attempt = 1; ; attempt++) {
       try {
-        let fileSha;
         try {
-          const existing = await octokit.rest.repos.getContent({
-            owner: process.env.GITHUB_OWNER,
-            repo: process.env.GITHUB_REPO,
-            path: filePath,
-          });
-          fileSha = existing.data.sha;
-        } catch {}
-
-        await octokit.rest.repos.createOrUpdateFileContents({
-          owner: process.env.GITHUB_OWNER,
-          repo: process.env.GITHUB_REPO,
-          path: filePath,
-          message: `docs: upload transcript for ticket #${ticketId}`,
-          content: Buffer.from(mdxContent).toString('base64'),
-          sha: fileSha,
-        });
+          // a transcript is almost always a new file, so its sha is only looked up when github says one already exists
+          await commit(undefined);
+        } catch (error) {
+          if (error.status !== 422) throw error;
+          const existing = await octokit.rest.repos.getContent(target);
+          await commit(existing.data.sha);
+        }
         console.log(`[${guildId}] [transcript] committed ${filePath}`);
         return;
       } catch (error) {
@@ -1940,8 +2046,18 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
     let messages = [];
     try {
+      // the delivery records and the ticket's details do not need the channel history, so they load while it is fetched
+      const extra = {
+        delivered: db
+          .collection('messagerecord')
+          .where('channelid', '==', channel.id)
+          .get()
+          .then((snap) => new Set(snap.docs.map((d) => d.id)))
+          .catch(() => null),
+        ticketinfo: ticketinfofor(channel.id, targetUser),
+      };
       messages = await fetchallmessages(channel);
-      await generatetranscript(channel, targetUser, messages, settings);
+      await generatetranscript(channel, targetUser, messages, settings, extra);
       transcriptfailures.delete(channel.id);
     } catch (err) {
       console.error(`[${guildId}] transcript error:`, err);
@@ -1972,43 +2088,51 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     let firstMessageContent = firstusertext(messages, client.user.id);
     if (firstMessageContent.length > 60) firstMessageContent = firstMessageContent.substring(0, 57) + '...';
 
-    let logMessageUrl = null;
-    if (settings.modmaillogchannelid) {
-      const logChannel = await channel.guild.channels.fetch(settings.modmaillogchannelid).catch(() => null);
-      if (logChannel) {
-        const idText = process.env.WEBAPP_URL
-          ? `[\`${channel.id}\`](${process.env.WEBAPP_URL}/?log=${channel.id})`
-          : `\`${channel.id}\``;
-        const desc =
-          `**${targetUser.tag.toLowerCase()}** (\`${targetUser.id}\`)\n` +
-          `${idText}: ${firstMessageContent}`;
-        const closeEmbed = buildconfigembed('', desc, settings.colors.alert).setFooter({
-          text: `thread closed by ${moderator.tag.toLowerCase()} (${moderator.id})`,
-          iconURL: moderator.displayAvatarURL(),
-        });
-        const sent = await logChannel
-          .send({ embeds: [closeEmbed] })
-          .catch(() => null);
-        if (sent) logMessageUrl = sent.url;
-      }
-    }
-
-    await db
-      .collection('tickets')
-      .doc(channel.id)
-      .update({ status: 'closed', closedat: new Date(), closedby: moderator.id, transcripturl: logMessageUrl })
-      .catch((err) => console.error(`[${guildId}] failed to update ticket status:`, err));
-    // after the status change, so the ticket being closed is no longer counted
-    updatePublicStats(db);
-
-    const userCloseEmbed = buildstandardembed(client.user, settings.closemessage, settings.colors.alert);
-    await targetUser.send({ embeds: [userCloseEmbed] }).catch(() => {});
     answered.delete(channel.id);
-    await askforrating(channel.id, targetUser, settings);
 
-    await channel
-      .send({ embeds: [buildconfigembed('closing ticket', 'this ticket will **close** in 5 seconds...', settings.colors.alert)] })
-      .catch(() => {});
+    const logflow = async () => {
+      let logMessageUrl = null;
+      if (settings.modmaillogchannelid) {
+        const logChannel = await channel.guild.channels.fetch(settings.modmaillogchannelid).catch(() => null);
+        if (logChannel) {
+          const idText = process.env.WEBAPP_URL
+            ? `[\`${channel.id}\`](${process.env.WEBAPP_URL}/?log=${channel.id})`
+            : `\`${channel.id}\``;
+          const desc =
+            `**${targetUser.tag.toLowerCase()}** (\`${targetUser.id}\`)\n` +
+            `${idText}: ${firstMessageContent}`;
+          const closeEmbed = buildconfigembed('', desc, settings.colors.alert).setFooter({
+            text: `thread closed by ${moderator.tag.toLowerCase()} (${moderator.id})`,
+            iconURL: moderator.displayAvatarURL(),
+          });
+          const sent = await logChannel.send({ embeds: [closeEmbed] }).catch(() => null);
+          if (sent) logMessageUrl = sent.url;
+        }
+      }
+
+      await db
+        .collection('tickets')
+        .doc(channel.id)
+        .update({ status: 'closed', closedat: new Date(), closedby: moderator.id, transcripturl: logMessageUrl })
+        .catch((err) => console.error(`[${guildId}] failed to update ticket status:`, err));
+      // after the status change, so the ticket being closed is no longer counted
+      updatePublicStats(db);
+    };
+
+    const userflow = async () => {
+      const userCloseEmbed = buildstandardembed(client.user, settings.closemessage, settings.colors.alert);
+      await targetUser.send({ embeds: [userCloseEmbed] }).catch(() => {});
+      await askforrating(channel.id, targetUser, settings);
+    };
+
+    // the closing notice, the log post and the user's dms do not depend on each other, so they go out together
+    await Promise.all([
+      channel
+        .send({ embeds: [buildconfigembed('closing ticket', 'this ticket will **close** in 5 seconds...', settings.colors.alert)] })
+        .catch(() => {}),
+      logflow(),
+      userflow(),
+    ]);
 
     setTimeout(() => {
       closing.delete(channel.id);
@@ -2026,7 +2150,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     const settings = await getsettings();
 
     if (message.attachments.size > 0 || /https?:\/\//i.test(message.content || '')) {
-      await handleimagelogging(message, settings);
+      handleimagelogging(message, settings).catch((err) => console.error(`[${guildId}] image log failed:`, err.message));
     }
 
     let text = message.content || '';
@@ -2238,6 +2362,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
   function start(token) {
     startautoclose();
+    watchdata();
+    warmtickets();
     if (externalClient) {
       getsettings()
         .then((s) => {
@@ -2278,6 +2404,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     client.off('error', onClientError);
     clearInterval(autoclosetimer);
     autoclosetimer = null;
+    for (const unsubscribe of unsubscribes) unsubscribe();
+    unsubscribes.length = 0;
     for (const t of scheduledCloses.values()) clearTimeout(t);
     scheduledCloses.clear();
     activetickets.clear();
