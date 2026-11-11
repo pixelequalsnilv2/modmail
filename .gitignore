@@ -2,3 +2,5 @@ node_modules/
 venv/
 .env
 config.json
+serviceaccountkey.json
+*.json.bak

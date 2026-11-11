@@ -1368,7 +1368,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
     if (command === 'block') {
       const targetUserId = args[0]?.replace(/[<@!>]/g, '');
-      if (!targetUserId) {
+      if (!/^\d{17,20}$/.test(targetUserId || '')) {
         await usage('block error', `usage: \`${p}block <user_id>\``);
         return true;
       }
@@ -1384,7 +1384,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
     if (command === 'unblock') {
       const targetUserId = args[0]?.replace(/[<@!>]/g, '');
-      if (!targetUserId) {
+      if (!/^\d{17,20}$/.test(targetUserId || '')) {
         await usage('unblock error', `usage: \`${p}unblock <user_id>\``);
         return true;
       }
