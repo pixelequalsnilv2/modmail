@@ -48,7 +48,6 @@ const DEFAULTS = {
   ratingmessage: 'how did we do? rate your ticket from 1 to 5.',
   leavealert: 'on',
   typing: 'off',
-  leavemessage: '**{user}** left the server. replies may not reach them anymore.',
   anonymous: 'off',
   anonymousname: 'staff team',
   messagecooldown: 0,
@@ -58,6 +57,15 @@ const DEFAULTS = {
   confirmticket: 'off',
   confirmmessage: 'you are about to open a ticket with the staff team. do you want to continue?',
   autoclose: 0,
+  paused: 'off',
+  pausemessage: 'we are not taking new tickets right now. please try again later.',
+  awayhours: '',
+  timezone: 'UTC',
+  awaymessage: 'our staff are away right now. we will reply when we are back.',
+  reminder: 0,
+  remindermessage: 'this ticket is still waiting for a staff reply.',
+  channelname: 'username',
+  maxtickets: 0,
   confirmemoji: '\u2705',
   notsentemoji: '\u274c',
   modcategoryid: '',
@@ -85,7 +93,6 @@ const SETTINGS_FIELDS = {
   ratingmessage: { type: 'text', max: 2000, allowSpaces: true },
   leavealert: { type: 'enum', values: ['on', 'off'] },
   typing: { type: 'enum', values: ['on', 'off'] },
-  leavemessage: { type: 'text', max: 2000, allowSpaces: true }, // {user} and {id} are filled in by the bot
   anonymous: { type: 'enum', values: ['on', 'off'] }, // auto-anonymous ?r and saved messages
   anonymousname: { type: 'text', max: 80, allowSpaces: true },
   // security: checked when a dm would open a new ticket (the cooldown applies to every dm)
@@ -96,6 +103,15 @@ const SETTINGS_FIELDS = {
   confirmticket: { type: 'enum', values: ['on', 'off'] },
   confirmmessage: { type: 'text', max: 2000, allowSpaces: true },
   autoclose: { type: 'seconds' },
+  paused: { type: 'enum', values: ['on', 'off'] },
+  pausemessage: { type: 'text', max: 2000, allowSpaces: true },
+  awayhours: { type: 'hours' }, // "HH:MM-HH:MM", empty is off
+  timezone: { type: 'timezone' }, // IANA name like Europe/London
+  awaymessage: { type: 'text', max: 2000, allowSpaces: true },
+  reminder: { type: 'seconds' },
+  remindermessage: { type: 'text', max: 2000, allowSpaces: true },
+  channelname: { type: 'enum', values: ['username', 'userid', 'number'] },
+  maxtickets: { type: 'count', max: 500 }, // 0 is no limit
   confirmemoji: { type: 'emoji', max: 64 },
   notsentemoji: { type: 'emoji', max: 64 },
   modcategoryid: { type: 'id' },
@@ -543,7 +559,7 @@ function startDashboardApi({ db, running, support = null, port }) {
       for (const [key, rule] of Object.entries(SETTINGS_FIELDS)) {
         if (rule.type === 'idlist') {
           out[key] = Array.isArray(data[key]) ? data[key].map(String) : [];
-        } else if (rule.type === 'seconds') {
+        } else if (rule.type === 'seconds' || rule.type === 'count') {
           out[key] = Number.isInteger(data[key]) ? data[key] : DEFAULTS[key];
         } else {
           out[key] = typeof data[key] === 'string' ? data[key] : DEFAULTS[key];
@@ -594,8 +610,30 @@ function startDashboardApi({ db, running, support = null, port }) {
         continue;
       }
 
+      if (rule.type === 'count') {
+        if (!Number.isInteger(value) || value < 0 || value > rule.max) return bad(`${key} must be a whole number from 0 to ${rule.max}`);
+        patch[key] = value;
+        continue;
+      }
+
       if (typeof value !== 'string') return bad(`${key} must be text`);
       const trimmed = value.trim();
+
+      if (rule.type === 'hours') {
+        const ok = /^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(trimmed) && trimmed.slice(0, 5) !== trimmed.slice(6);
+        if (trimmed && !ok) return bad('away hours must look like 22:00-08:00');
+        patch[key] = trimmed;
+        continue;
+      }
+      if (rule.type === 'timezone') {
+        try {
+          new Intl.DateTimeFormat('en-GB', { timeZone: trimmed || 'UTC' });
+        } catch {
+          return bad('unknown time zone, use a name like Europe/London');
+        }
+        patch[key] = trimmed || 'UTC';
+        continue;
+      }
 
       if (rule.type === 'id') {
         if (trimmed && !isSnowflake(trimmed)) return bad(`${key} must be a discord id`);

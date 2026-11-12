@@ -25,7 +25,25 @@ const DURATION_LIMITS = {
   minaccountage: [60, 365 * 86400],
   minservertime: [60, 365 * 86400],
   autoclose: [600, 30 * 86400],
+  reminder: [300, 7 * 86400],
 };
+
+// true while the server's away hours ("22:00-08:00", in its time zone) are running
+function isaway(settings, now = new Date()) {
+  const m = /^(\d\d):(\d\d)-(\d\d):(\d\d)$/.exec(settings.awayhours || '');
+  if (!m) return false;
+  let clock;
+  try {
+    clock = new Intl.DateTimeFormat('en-GB', { timeZone: settings.timezone || 'UTC', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
+  } catch {
+    clock = now.toISOString().slice(11, 16);
+  }
+  const [h, min] = clock.split(':').map(Number);
+  const t = h * 60 + min;
+  const start = +m[1] * 60 + +m[2];
+  const end = +m[3] * 60 + +m[4];
+  return start <= end ? t >= start && t < end : t >= start || t < end;
+}
 
 // "30s", "10m", "12h", "7d", "2w" -> seconds. "off" / "0" -> 0. anything else -> null
 function parseduration(input) {
@@ -77,6 +95,15 @@ const defaultsettings = {
   confirmticket: 'off',
   confirmmessage: 'you are about to open a ticket with the staff team. do you want to continue?',
   autoclose: 0, // seconds with no user message or staff reply before a ticket closes itself
+  paused: 'off', // on: no new tickets open, open ones keep working
+  pausemessage: 'we are not taking new tickets right now. please try again later.',
+  awayhours: '', // "22:00-08:00" in timezone, empty is off
+  timezone: 'UTC',
+  awaymessage: 'our staff are away right now. we will reply when we are back.',
+  reminder: 0, // seconds a user message can wait for a staff reply before staff are pinged
+  remindermessage: 'this ticket is still waiting for a staff reply.',
+  channelname: 'username', // username | userid | number
+  maxtickets: 0, // open tickets allowed at once, 0 is no limit
   blockmessage: 'you are currently blocked from using modmail.',
   subscribemessage: 'you have **subscribed to** notifications for this ticket.',
   unsubscribemessage: 'you have **unsubscribed from** notifications for this ticket.',
@@ -538,6 +565,14 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   async function createTicketForUser(guild, user, settings, knownMember = null) {
     if (!settings.modcategoryid) return null;
 
+    let channelName = user.username.toLowerCase();
+    if (settings.channelname === 'userid') channelName = user.id;
+    if (settings.channelname === 'number') {
+      // shortcut: two tickets opened in the same moment can get the same number, move to a counter doc if that matters
+      const total = await db.collection('tickets').where('guildid', '==', guildId).count().get().then((a) => a.data().count).catch(() => 0);
+      channelName = `ticket-${String(total + 1).padStart(4, '0')}`;
+    }
+
     // the past ticket count, the member and the new channel do not depend on each other, so they are fetched together
     const [ticketCount, member, modchannel] = await Promise.all([
       db
@@ -550,7 +585,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         .catch(() => 0),
       knownMember ?? guild.members.fetch(user.id).catch(() => null),
       guild.channels.create({
-        name: `${user.username.toLowerCase()}`,
+        name: channelName,
         type: ChannelType.GuildText,
         parent: settings.modcategoryid,
         topic: `modmail ticket | user: ${user.tag.toLowerCase()} (${user.id})`,
@@ -591,7 +626,10 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         subscribers: [],
       }),
       modchannel.send({ content: staffPing.length > 0 ? staffPing : undefined, embeds: [creationEmbed] }),
-      user.send({ embeds: [openEmbed] }).catch(() => null),
+      user
+        .send({ embeds: [openEmbed] })
+        .then(() => isaway(settings) && user.send({ embeds: [buildstandardembed(client.user, settings.awaymessage, settings.colors.alert)] }))
+        .catch(() => null),
     ]);
     updatePublicStats(db);
 
@@ -861,6 +899,12 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       if (!member) return { notMember: true };
       const refused = ticketgate(message.author, member, settings);
       if (refused) return { refused };
+      if (settings.paused === 'on') return { refused: settings.pausemessage };
+      const max = Number(settings.maxtickets) || 0;
+      if (max) {
+        const open = await db.collection('tickets').where('guildid', '==', guildId).where('status', '==', 'open').count().get().catch(() => null);
+        if (open && open.data().count >= max) return { refused: 'too many tickets are open right now. please try again later.' };
+      }
       if (settings.confirmticket === 'on' && !confirmed) return { confirm: true };
       return { channel: await createTicketForUser(guild, message.author, settings, member), fresh: true };
     });
@@ -967,8 +1011,10 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           scheduled: 'scheduledclosemessage',
           scheduling: 'closeschedulingmessage',
           rating: 'ratingmessage',
-          leave: 'leavemessage',
           confirm: 'confirmmessage',
+          pause: 'pausemessage',
+          away: 'awaymessage',
+          reminder: 'remindermessage',
         };
         if (!validTypes[targetType] || !newMsg) {
           await usage('config error', `usage: \`${p}config response <${Object.keys(validTypes).join('|')}> <new message>\``);
@@ -1061,7 +1107,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       }
 
       // durations: cooldown between dms, minimum account age, minimum time in the server, auto close
-      const durationKeys = { cooldown: 'messagecooldown', accountage: 'minaccountage', servertime: 'minservertime', autoclose: 'autoclose' };
+      const durationKeys = { cooldown: 'messagecooldown', accountage: 'minaccountage', servertime: 'minservertime', autoclose: 'autoclose', reminder: 'reminder' };
       if (durationKeys[sub]) {
         const key = durationKeys[sub];
         const [min, max] = DURATION_LIMITS[key];
@@ -1086,6 +1132,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           accountage: 'accounts younger than %s cannot open tickets.',
           servertime: 'members must be in the server for %s before opening a ticket.',
           autoclose: 'tickets close after %s with no user message or staff reply.',
+          reminder: 'staff are pinged when a user waits %s for a reply.',
         }[sub];
         await usage('configuration updated', seconds ? what.replace('%s', `**${formatduration(seconds)}**`) : `${sub} **off**.`);
         return true;
@@ -1143,23 +1190,87 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       }
 
       // on/off switches: leave alerts are on until turned off, auto-anonymous replies are off until turned on
-      if (sub === 'leavealert' || sub === 'anonymous') {
+      const switches = { leavealert: 'leavealert', anonymous: 'anonymous', typing: 'typing', pause: 'paused' };
+      if (switches[sub]) {
+        const key = switches[sub];
         const choice = { on: 'on', enable: 'on', off: 'off', disable: 'off' }[args[1]?.toLowerCase()];
-        const current = settings[sub] === 'on' ? 'on' : 'off';
+        const current = settings[key] === 'on' ? 'on' : 'off';
         if (!choice) {
           await usage('config error', `${sub} is **${current}**.\nusage: \`${p}config ${sub} <on|off>\``);
           return true;
         }
-        await savesettings({ [sub]: choice });
-        const text =
-          sub === 'leavealert'
-            ? choice === 'on'
-              ? `leave alerts **on**. tickets show a message when their user leaves the server. change it with \`${p}config response leave <message>\`.`
-              : 'leave alerts **off**.'
-            : choice === 'on'
+        await savesettings({ [key]: choice });
+        const text = {
+          leavealert: choice === 'on' ? 'leave alerts **on**. tickets show a message when their user leaves the server.' : 'leave alerts **off**.',
+          anonymous:
+            choice === 'on'
               ? `auto-anonymous **on**. \`${p}r\` and saved messages are sent as **${settings.anonymousname || defaultsettings.anonymousname}**.`
-              : `auto-anonymous **off**. use \`${p}ar\` or \`${p}as <message>\` to send anonymously.`;
+              : `auto-anonymous **off**. use \`${p}ar\` or \`${p}as <message>\` to send anonymously.`,
+          typing: `typing indicator **${choice}**.`,
+          pause:
+            choice === 'on'
+              ? `new tickets **paused**. open tickets keep working. change the reply with \`${p}config response pause <message>\`.`
+              : 'new tickets **unpaused**.',
+        }[sub];
         await usage('configuration updated', text);
+        return true;
+      }
+
+      if (sub === 'away') {
+        const input = (args[1] || '').toLowerCase();
+        const valid = /^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(input) && input.slice(0, 5) !== input.slice(6);
+        if (input !== 'off' && !valid) {
+          await usage(
+            'config error',
+            `away hours are **${settings.awayhours || 'off'}** (${settings.timezone || 'UTC'}).\nusage: \`${p}config away <22:00-08:00|off>\``
+          );
+          return true;
+        }
+        await savesettings({ awayhours: input === 'off' ? '' : input });
+        await usage(
+          'configuration updated',
+          input === 'off' ? 'away hours **off**.' : `away hours set to **${input}** (${settings.timezone || 'UTC'}). new tickets in that time get the away message.`
+        );
+        return true;
+      }
+
+      if (sub === 'timezone') {
+        const zone = args[1] || '';
+        let ok = Boolean(zone);
+        try {
+          new Intl.DateTimeFormat('en-GB', { timeZone: zone });
+        } catch {
+          ok = false;
+        }
+        if (!ok) {
+          await usage('config error', `the time zone is **${settings.timezone || 'UTC'}**.\nusage: \`${p}config timezone <Europe/London>\``);
+          return true;
+        }
+        await savesettings({ timezone: zone });
+        await usage('configuration updated', `time zone set to **${zone}**.`);
+        return true;
+      }
+
+      if (sub === 'channelname') {
+        const choice = (args[1] || '').toLowerCase();
+        if (!['username', 'userid', 'number'].includes(choice)) {
+          await usage('config error', `ticket channels are named by **${settings.channelname || 'username'}**.\nusage: \`${p}config channelname <username|userid|number>\``);
+          return true;
+        }
+        await savesettings({ channelname: choice });
+        await usage('configuration updated', `new ticket channels are named by **${choice}**.`);
+        return true;
+      }
+
+      if (sub === 'maxtickets') {
+        const input = (args[1] || '').toLowerCase();
+        const n = input === 'off' ? 0 : /^\d+$/.test(input) ? Number(input) : NaN;
+        if (!Number.isInteger(n) || n < 0 || n > 500) {
+          await usage('config error', `the ticket limit is **${Number(settings.maxtickets) || 'off'}**.\nusage: \`${p}config maxtickets <1-500|off>\``);
+          return true;
+        }
+        await savesettings({ maxtickets: n });
+        await usage('configuration updated', n ? `up to **${n}** tickets can be open at once.` : 'ticket limit **off**.');
         return true;
       }
 
@@ -1222,7 +1333,14 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           `• \`${p}config notsentemoji <emoji>\`\n` +
           `• \`${p}config presence <text>\`\n` +
           `• \`${p}config ratings <on|off>\`\n` +
-          `• \`${p}config leavealert <on|off>\` (message: \`${p}config response leave <text>\`, use {user} and {id})\n` +
+          `• \`${p}config leavealert <on|off>\`\n` +
+          `• \`${p}config typing <on|off>\` (typing indicator)\n` +
+          `• \`${p}config pause <on|off>\` (stop new tickets)\n` +
+          `• \`${p}config away <22:00-08:00|off>\` (away hours)\n` +
+          `• \`${p}config timezone <Europe/London>\`\n` +
+          `• \`${p}config reminder <time|off>\` (ping staff when a user waits)\n` +
+          `• \`${p}config channelname <username|userid|number>\`\n` +
+          `• \`${p}config maxtickets <1-500|off>\`\n` +
           `• \`${p}config anonymous <on|off>\` (auto-anonymous replies)\n` +
           `• \`${p}config anonname <name>\`\n` +
           `• \`${p}config cooldown <time|off>\` (time between a user's messages)\n` +
@@ -1514,12 +1632,14 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     });
   }
 
-  // closes tickets that have had no user message or staff reply for the server's autoclose time
+  // closes tickets that have had no user message or staff reply for the server's autoclose time,
+  // and pings staff once when a user message has waited longer than the reminder time
   async function autoclosesweep() {
     if (stopped) return;
     const settings = await getsettings();
     const limit = Number(settings.autoclose) || 0;
-    if (!limit) return;
+    const remind = Number(settings.reminder) || 0;
+    if (!limit && !remind) return;
     const guild = client.guilds.cache.get(guildId);
     if (!guild) return;
 
@@ -1529,7 +1649,18 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       if (stopped) return;
       const t = doc.data();
       const last = Math.max(ms(t.lastusermessageat), ms(t.lastreplyat), ms(t.createdat));
-      if (!last || Date.now() - last < limit * 1000) continue;
+      const waiting = ms(t.lastusermessageat) > ms(t.lastreplyat) && ms(t.remindedat) < ms(t.lastusermessageat);
+      if (remind && waiting && Date.now() - ms(t.lastusermessageat) >= remind * 1000 && !closing.has(doc.id)) {
+        const channel = await guild.channels.fetch(doc.id).catch(() => null);
+        if (channel) {
+          const ping = (settings.staffroles || []).map((id) => `<@&${id}>`).join(' ');
+          await channel
+            .send({ content: ping || undefined, embeds: [buildconfigembed('reminder', settings.remindermessage, settings.colors.alert)] })
+            .catch(() => null);
+          await doc.ref.update({ remindedat: new Date() }).catch(() => null);
+        }
+      }
+      if (!limit || !last || Date.now() - last < limit * 1000) continue;
       if (scheduledCloses.has(doc.id) || closing.has(doc.id)) continue;
 
       const channel = await guild.channels.fetch(doc.id).catch(() => null);
@@ -2352,7 +2483,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       if (!channel) return;
 
       const name = (member.user?.tag || member.user?.username || member.id).toLowerCase();
-      const text = (settings.leavemessage || defaultsettings.leavemessage).replaceAll('{user}', name).replaceAll('{id}', member.id);
+      const text = defaultsettings.leavemessage.replaceAll('{user}', name).replaceAll('{id}', member.id);
       await channel.send({ embeds: [buildconfigembed('user left the server', text, settings.colors.alert)] });
     } catch (err) {
       console.error(`[${guildId}] member leave error:`, err);
@@ -2425,4 +2556,4 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   return { client, guildId, start, stop };
 }
 
-module.exports = { createModmailInstance, statusCommandJSON, NOTE_MAX_LENGTH, DURATION_LIMITS };
+module.exports = { createModmailInstance, statusCommandJSON, NOTE_MAX_LENGTH, DURATION_LIMITS, isaway };
