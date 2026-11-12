@@ -65,6 +65,7 @@ const defaultsettings = {
   ratings: 'off',
   ratingmessage: 'how did we do? rate your ticket from 1 to 5.',
   leavealert: 'on',
+  typing: 'off',
   leavemessage: '**{user}** left the server. replies may not reach them anymore.',
   anonymous: 'off', // on: ?r and saved messages are anonymous unless staff use them some other way
   anonymousname: 'staff team',
@@ -626,6 +627,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     const roleName = gethighestpermissionrole(member);
     const sender = anonymous ? anonsender(settings, message.guild) : message.author;
     const mirrored = buildstandardembed(message.author, text, settings.colors.mod, anonymous ? 'anonymous' : roleName, attachmentUrl);
+    if (settings.typing === 'on') targetuser.createDM().then((dm) => dm.sendTyping()).catch(() => null);
 
     // the dm and its mirror are sent at the same time. a mirror whose dm failed is taken down again, so staff
     // never see a reply the user did not get.
@@ -866,6 +868,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     }
     if (opened.confirm) return askticketconfirm(message, settings);
     const modchannel = opened.channel;
+    if (modchannel && settings.typing === 'on') modchannel.sendTyping().catch(() => null);
 
     if (!modchannel) {
       if (settings.notsentemoji) await message.react(settings.notsentemoji).catch(() => null);

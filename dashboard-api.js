@@ -47,6 +47,7 @@ const DEFAULTS = {
   ratings: 'off',
   ratingmessage: 'how did we do? rate your ticket from 1 to 5.',
   leavealert: 'on',
+  typing: 'off',
   leavemessage: '**{user}** left the server. replies may not reach them anymore.',
   anonymous: 'off',
   anonymousname: 'staff team',
@@ -83,6 +84,7 @@ const SETTINGS_FIELDS = {
   ratings: { type: 'enum', values: ['on', 'off'] },
   ratingmessage: { type: 'text', max: 2000, allowSpaces: true },
   leavealert: { type: 'enum', values: ['on', 'off'] },
+  typing: { type: 'enum', values: ['on', 'off'] },
   leavemessage: { type: 'text', max: 2000, allowSpaces: true }, // {user} and {id} are filled in by the bot
   anonymous: { type: 'enum', values: ['on', 'off'] }, // auto-anonymous ?r and saved messages
   anonymousname: { type: 'text', max: 80, allowSpaces: true },
