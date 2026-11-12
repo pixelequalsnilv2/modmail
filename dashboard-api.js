@@ -1428,6 +1428,12 @@ function startDashboardApi({ db, running, support = null, port }) {
     next();
   }
 
+  // channel names for showing <#id> mentions. empty while the bot is offline, so the site shows a plain #channel
+  app.get('/api/servers/:id/channels', auth, serverAccess, (req, res) => {
+    const guild = clientFor(req.license.id)?.guilds?.cache?.get(req.license.id);
+    res.json({ channels: guild ? Object.fromEntries(guild.channels.cache.map((c) => [c.id, c.name])) : {} });
+  });
+
   // saved messages (the same docs ?message creates: messages/{guildId}_{name})
   app.get('/api/servers/:id/messages', auth, serverAccess, needs('messages'), async (req, res) => {
     const id = req.license.id;

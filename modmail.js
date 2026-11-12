@@ -1826,6 +1826,23 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       }
     }
 
+    // lets someone else see and talk in this ticket channel, or takes that away again
+    if (command === 'add' || command === 'remove') {
+      const id = (args[0] || '').replace(/[<@!>]/g, '');
+      const target = /^\d{17,20}$/.test(id) ? await message.guild.members.fetch(id).catch(() => null) : null;
+      if (!target) return usage(`${command} error`, `usage: \`${p}${command} <@user|user_id>\` (they must be in the server)`);
+      try {
+        if (command === 'add') {
+          await message.channel.permissionOverwrites.edit(target.id, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true, AttachFiles: true });
+          return usage('user added', `<@${target.id}> can now see and talk in this ticket.`);
+        }
+        await message.channel.permissionOverwrites.delete(target.id);
+        return usage('user removed', `<@${target.id}> was removed from this ticket.`);
+      } catch {
+        return usage(`${command} error`, 'could not change the channel. please check if the bot has the **manage roles** permission.');
+      }
+    }
+
     // ?ar is always anonymous; ?r follows the server's auto-anonymous setting
     const anonreply = command === 'ar' || command === 'areply';
     if (command === 'r' || command === 'reply' || anonreply) {
