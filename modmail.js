@@ -1834,10 +1834,10 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       try {
         if (command === 'add') {
           await message.channel.permissionOverwrites.edit(target.id, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true, AttachFiles: true });
-          return usage('user added', `<@${target.id}> can now see and talk in this ticket.`);
+          return usage('user added', `added <@${target.id}> to the ticket.`);
         }
         await message.channel.permissionOverwrites.delete(target.id);
-        return usage('user removed', `<@${target.id}> was removed from this ticket.`);
+        return usage('user removed', `removed <@${target.id}> from the ticket.`);
       } catch {
         return usage(`${command} error`, 'could not change the channel. please check if the bot has the **manage roles** permission.');
       }
@@ -2142,11 +2142,24 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     const escapeTranscript = (str) =>
       String(str).replace(/[&<>"{}`]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '{': '&#123;', '}': '&#125;', '`': '&#96;' })[c]);
 
+    // mentions are saved as <@name> so the log shows who was meant. a user that cannot be found reads as unknown-user
+    const guild = client.guilds.cache.get(guildId);
+    const userNames = new Map();
+    const mentioned = new Set(messageHistory.flatMap((m) => [...(m.content || '').matchAll(/<@!?(\d{17,20})>/g)].map((x) => x[1])));
+    await Promise.all(
+      [...mentioned].map(async (id) => {
+        const found = guild?.members.cache.get(id)?.user ?? (await client.users.fetch(id).catch(() => null));
+        if (found) userNames.set(id, found.username);
+      })
+    );
+    const safeName = (name) => String(name).replace(/[<>\n]/g, '');
+
     const cleanDiscordText = (str) => {
       if (!str) return '';
       return escapeTranscript(
         str
-          .replace(/<@&?\d+>/g, '[mention]')
+          .replace(/<@&(\d+)>/g, (_, id) => `<@${safeName(guild?.roles.cache.get(id)?.name ?? 'unknown-role')}>`)
+          .replace(/<@!?(\d+)>/g, (_, id) => `<@${safeName(userNames.get(id) ?? 'unknown-user')}>`)
           .replace(/<t:(\d+):?[A-Za-z]?>/g, (_, p1) => new Date(p1 * 1000).toLocaleString())
       );
     };
