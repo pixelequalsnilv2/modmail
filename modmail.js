@@ -627,7 +627,10 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     const roleName = gethighestpermissionrole(member);
     const sender = anonymous ? anonsender(settings, message.guild) : message.author;
     const mirrored = buildstandardembed(message.author, text, settings.colors.mod, anonymous ? 'anonymous' : roleName, attachmentUrl);
-    if (settings.typing === 'on') targetuser.createDM().then((dm) => dm.sendTyping()).catch(() => null);
+    if (settings.typing === 'on') {
+      targetuser.createDM().then((dm) => dm.sendTyping()).catch(() => null);
+      message.channel.sendTyping().catch(() => null);
+    }
 
     // the dm and its mirror are sent at the same time. a mirror whose dm failed is taken down again, so staff
     // never see a reply the user did not get.
