@@ -14,7 +14,7 @@ const {
   ActivityType,
   SlashCommandBuilder,
 } = require('discord.js');
-const { Octokit } = require('@octokit/rest');
+const zlib = require('zlib');
 const { FieldValue } = require('firebase-admin/firestore');
 const metrics = require('./metrics');
 
@@ -67,8 +67,6 @@ function formatduration(seconds) {
   const n = seconds / size;
   return `${n} ${name}${n === 1 ? '' : 's'}`;
 }
-
-const octokit = process.env.GITHUB_TOKEN ? new Octokit({ auth: process.env.GITHUB_TOKEN }) : null;
 
 const defaultsettings = {
   prefix: '?',
@@ -2122,10 +2120,6 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   }
 
   async function generateAndUploadMDX(ticketId, user, messageHistory, ticketinfo = null) {
-    if (!octokit) {
-      console.warn(`[${guildId}] [transcript] GITHUB_TOKEN not set, skipping upload`);
-      return;
-    }
 
     const { ticketCount, creationDate } = await (ticketinfo ?? ticketinfofor(ticketId, user));
 
@@ -2177,35 +2171,12 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       mdxContent += `</DiscordMessage>\n\n`;
     }
 
-    // every server commits to the same repo, so tickets closing together can conflict: retry before giving up
-    const filePath = `logs/${ticketId}.mdx`;
-    const target = { owner: process.env.GITHUB_OWNER, repo: process.env.GITHUB_REPO, path: filePath };
-    const commit = (sha) =>
-      octokit.rest.repos.createOrUpdateFileContents({
-        ...target,
-        message: `docs: upload transcript for ticket #${ticketId}`,
-        content: Buffer.from(mdxContent).toString('base64'),
-        sha,
-      });
-    const maxAttempts = 3;
-    for (let attempt = 1; ; attempt++) {
-      try {
-        try {
-          // a transcript is almost always a new file, so its sha is only looked up when github says one already exists
-          await commit(undefined);
-        } catch (error) {
-          if (error.status !== 422) throw error;
-          const existing = await octokit.rest.repos.getContent(target);
-          await commit(existing.data.sha);
-        }
-        console.log(`[${guildId}] [transcript] committed ${filePath}`);
-        return;
-      } catch (error) {
-        console.error(`[${guildId}] [transcript] github upload failed (attempt ${attempt}/${maxAttempts}):`, error.message);
-        if (attempt >= maxAttempts) throw error;
-        await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
-      }
-    }
+    // gzipped, so even a very long ticket stays far under firestore's 1 MiB document limit
+    await db
+      .collection('transcripts')
+      .doc(ticketId)
+      .set({ guildid: guildId, gz: zlib.gzipSync(mdxContent), savedat: new Date() });
+    console.log(`[${guildId}] [transcript] saved ${ticketId}`);
   }
 
   async function closeticket(channel, targetUser, settings, moderator) {

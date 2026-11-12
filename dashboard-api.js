@@ -7,6 +7,7 @@
 // tokenenc (the encrypted customer bot token) and owner ids.
 
 const crypto = require('crypto');
+const zlib = require('zlib');
 const express = require('express');
 const cors = require('cors');
 const { FieldValue } = require('firebase-admin/firestore');
@@ -922,8 +923,8 @@ function startDashboardApi({ db, running, support = null, port }) {
   });
 
   /* ---------------- ticket logs (private, read through the api) ---------------- */
-  // transcripts live in a private github repo. the browser never talks to github: it asks this api,
-  // which checks the user manages the ticket's server and then reads the file with GITHUB_TOKEN.
+  // transcripts are gzipped firestore docs (transcripts/{ticketId}). the browser never reads them directly:
+  // it asks this api, which checks the user manages the ticket's server first.
 
   // makes sure this user may see a ticket. licenseStatus is null when the server has no license doc.
   async function ticketAccess(req, ticketId, allowed = ['logs']) {
@@ -960,8 +961,13 @@ function startDashboardApi({ db, running, support = null, port }) {
     if (access.status !== 200) return access;
     const { guildId } = access;
 
+    const saved = await db.collection('transcripts').doc(ticketId).get();
+    if (saved.exists) return { status: 200, content: zlib.gunzipSync(saved.data().gz).toString('utf8'), guildId };
+
+    // shortcut: logs from before the move to firestore are read from github until import-logs.js has copied them all,
+    // then this fallback and GITHUB_TOKEN can go
     const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
-    if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) return { status: 503, error: 'log storage is not configured' };
+    if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) return { status: 404, error: 'no transcript was saved for this ticket' };
 
     const branch = process.env.GITHUB_BRANCH || 'main';
     const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/logs/${ticketId}.mdx?ref=${encodeURIComponent(branch)}`;
@@ -1889,24 +1895,18 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   }
 
+  // transcripts are firestore docs now, so this reads one the same way the logs page does
   async function checkLogStorage() {
-    const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
-    if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) return svc('logs', 'log storage', 'unconfigured', null, 'not configured');
+    const t = Date.now();
     try {
-      const { res, ms } = await timedFetch(`https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}`, {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          Authorization: `Bearer ${GITHUB_TOKEN}`,
-          'User-Agent': 'modmail-dashboard',
-        },
-      });
-      if (res.ok) return svc('logs', 'log storage', ms > SLOW_MS ? 'degraded' : 'operational', ms, ms > SLOW_MS ? 'slow responses' : 'transcripts available');
-      if (res.status === 401 || res.status === 403 || res.status === 404) {
-        return svc('logs', 'log storage', 'down', ms, 'the github token cannot access the log repo');
-      }
-      return svc('logs', 'log storage', 'degraded', ms, `github responded with http ${res.status}`);
-    } catch {
-      return svc('logs', 'log storage', 'down', null, 'could not reach github');
+      await Promise.race([
+        db.collection('transcripts').limit(1).get(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000)),
+      ]);
+      const ms = Date.now() - t;
+      return svc('logs', 'log storage', ms > SLOW_MS ? 'degraded' : 'operational', ms, ms > SLOW_MS ? 'slow responses' : 'transcripts available');
+    } catch (err) {
+      return svc('logs', 'log storage', 'down', null, err.message === 'timeout' ? 'timed out' : 'could not read transcripts');
     }
   }
 
@@ -2867,10 +2867,11 @@ function startDashboardApi({ db, running, support = null, port }) {
     }
   });
 
-  // removes logs/{ticketId}.mdx from the transcript repo. a file that is already gone counts as removed.
+  // removes the transcript from firestore and the old copy in the github repo. one already gone counts as removed.
   async function deleteTranscript(ticketId) {
+    await db.collection('transcripts').doc(ticketId).delete();
     const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
-    if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) throw new Error('log storage is not configured');
+    if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) return;
 
     const branch = process.env.GITHUB_BRANCH || 'main';
     const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/logs/${ticketId}.mdx`;
