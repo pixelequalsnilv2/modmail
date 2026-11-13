@@ -58,6 +58,9 @@ const DEFAULTS = {
   confirmticket: 'off',
   confirmmessage: 'you are about to open a ticket with the staff team. do you want to continue?',
   autoclose: 0,
+  topics: 'off',
+  topicprompt: 'what is your ticket about?',
+  topiclist: [],
   paused: 'off',
   pausemessage: 'we are not taking new tickets right now. please try again later.',
   awayhours: '',
@@ -104,6 +107,9 @@ const SETTINGS_FIELDS = {
   confirmticket: { type: 'enum', values: ['on', 'off'] },
   confirmmessage: { type: 'text', max: 2000, allowSpaces: true },
   autoclose: { type: 'seconds' },
+  topics: { type: 'enum', values: ['on', 'off'] },
+  topicprompt: { type: 'text', max: 2000, allowSpaces: true },
+  topiclist: { type: 'topics', max: 10 }, // [{ id, name, emoji, categoryid, message }]
   paused: { type: 'enum', values: ['on', 'off'] },
   pausemessage: { type: 'text', max: 2000, allowSpaces: true },
   awayhours: { type: 'hours' }, // "HH:MM-HH:MM", empty is off
@@ -562,6 +568,8 @@ function startDashboardApi({ db, running, support = null, port }) {
           out[key] = Array.isArray(data[key]) ? data[key].map(String) : [];
         } else if (rule.type === 'seconds' || rule.type === 'count') {
           out[key] = Number.isInteger(data[key]) ? data[key] : DEFAULTS[key];
+        } else if (rule.type === 'topics') {
+          out[key] = Array.isArray(data[key]) ? data[key] : [];
         } else {
           out[key] = typeof data[key] === 'string' ? data[key] : DEFAULTS[key];
         }
@@ -614,6 +622,28 @@ function startDashboardApi({ db, running, support = null, port }) {
       if (rule.type === 'count') {
         if (!Number.isInteger(value) || value < 0 || value > rule.max) return bad(`${key} must be a whole number from 0 to ${rule.max}`);
         patch[key] = value;
+        continue;
+      }
+
+      // each topic is shown in a discord menu, so its name and emoji must be ones discord accepts
+      if (rule.type === 'topics') {
+        if (!Array.isArray(value)) return bad('topics must be a list');
+        if (value.length > rule.max) return bad(`you can have up to ${rule.max} topics`);
+        const topics = [];
+        for (const t of value) {
+          const name = typeof t?.name === 'string' ? t.name.trim() : '';
+          const emoji = typeof t?.emoji === 'string' ? t.emoji.trim() : '';
+          const categoryid = typeof t?.categoryid === 'string' ? t.categoryid.trim() : '';
+          const message = typeof t?.message === 'string' ? t.message.trim() : '';
+          if (!name || name.length > 50) return bad('every topic needs a name of up to 50 characters');
+          if (emoji && !/^<a?:\w{2,32}:\d{17,21}>$/.test(emoji) && (emoji.length > 16 || /[\s\w]/.test(emoji))) return bad(`the emoji for ${name} is not a single emoji`);
+          if (categoryid && !isSnowflake(categoryid)) return bad(`the category for ${name} must be a discord id`);
+          if (message.length > 2000) return bad(`the message for ${name} is too long (max 2000)`);
+          const id = typeof t?.id === 'string' && /^[a-z0-9]{1,20}$/.test(t.id) ? t.id : crypto.randomBytes(4).toString('hex');
+          topics.push({ id, name, emoji, categoryid, message });
+        }
+        if (new Set(topics.map((t) => t.id)).size !== topics.length) return bad('two topics have the same id');
+        patch[key] = topics;
         continue;
       }
 
@@ -680,13 +710,15 @@ function startDashboardApi({ db, running, support = null, port }) {
       }
 
       await db.collection('settings').doc(req.license.id).set({ ...patch, updatedat: new Date() }, { merge: true });
-      const show = (v) => (Array.isArray(v) ? v.join(', ') : String(v ?? '')).slice(0, 80);
+      // topics are objects, so list items are compared as json; the log only shows the first 80 characters
+      const full = (v) => (Array.isArray(v) ? v.map((x) => (x && typeof x === 'object' ? x.name ?? JSON.stringify(x) : x)).join(', ') : String(v ?? ''));
+      const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
       const changes = [];
       for (const [key, value] of Object.entries(patch)) {
         if (key === 'colors' || key === 'presenceset') continue;
         const old =
           typeof before[key] === 'string' || typeof before[key] === 'number' || Array.isArray(before[key]) ? before[key] : DEFAULTS[key];
-        if (show(old) !== show(value)) changes.push({ field: key, from: show(old), to: show(value) });
+        if (!same(old, value)) changes.push({ field: key, from: full(old).slice(0, 80), to: full(value).slice(0, 80) });
       }
       if (patch.colors) {
         for (const [k, n] of Object.entries(patch.colors)) {
@@ -1049,15 +1081,24 @@ function startDashboardApi({ db, running, support = null, port }) {
           const x = d.data();
           const createdat = toUnix(x.createdat);
           const closedat = toUnix(x.closedat);
-          return { id: d.id, userid: String(x.userid || ''), createdat, closedat, at: closedat || createdat || 0 };
+          return {
+            id: d.id,
+            userid: String(x.userid || ''),
+            createdat,
+            closedat,
+            at: closedat || createdat || 0,
+            rating: Number.isInteger(x.rating) ? x.rating : null,
+            ratingcomment: typeof x.ratingcomment === 'string' ? x.ratingcomment : null,
+            topic: typeof x.topic === 'string' ? x.topic : null,
+          };
         })
         .sort((a, b) => b.at - a.at)
         .slice(0, 500);
 
       const byUser = new Map();
-      for (const t of tickets) {
-        if (!byUser.has(t.userid)) byUser.set(t.userid, []);
-        byUser.get(t.userid).push({ id: t.id, createdat: t.createdat, closedat: t.closedat });
+      for (const { userid, at, ...ticket } of tickets) {
+        if (!byUser.has(userid)) byUser.set(userid, []);
+        byUser.get(userid).push(ticket);
       }
 
       const profiles = await resolveUsers([...byUser.keys()].filter(isSnowflake));
@@ -1078,6 +1119,49 @@ function startDashboardApi({ db, running, support = null, port }) {
     } catch (err) {
       console.error('[dashboard] log list failed:', err.message);
       res.status(500).json({ error: 'could not load ticket logs' });
+    }
+  });
+
+  // finds closed tickets whose transcript contains the words, a user or staff name, or a date as it reads in the log.
+  // returns { matches: [{ id, snippet }] } with a short piece of text around the first hit.
+  // shortcut: every transcript of the server is unzipped per search. fine for a few thousand tickets,
+  // add a search index if a server's logs grow far past that
+  app.get('/api/servers/:id/logs/search', auth, serverAccess, needs('logs'), async (req, res) => {
+    const id = req.license.id;
+    const q = String(req.query.q ?? '').trim().toLowerCase();
+    if (q.length < 2 || q.length > 100) return res.status(400).json({ error: 'search for 2 to 100 characters' });
+    try {
+      const seesTransferred = req.license.lic.ownerid === req.discord.user.id || (await isPanelAdmin(req.discord.user.id));
+      const [tickets, transcripts] = await Promise.all([
+        db.collection('tickets').where('guildid', '==', id).where('status', '==', 'closed').get(),
+        db.collection('transcripts').where('guildid', '==', id).get(),
+      ]);
+      const allowed = new Set(tickets.docs.filter((d) => seesTransferred || !d.data().transferredfrom).map((d) => d.id));
+      const matches = [];
+      for (const d of transcripts.docs) {
+        if (!allowed.has(d.id)) continue;
+        // the readable text only. markup is dropped before decoding, so typed text like <@brad> survives,
+        // and each message keeps its time and author so dates and staff names can be found
+        const text = decodeLog(
+          zlib
+            .gunzipSync(d.data().gz)
+            .toString('utf8')
+            .replace(/<DiscordMessage\b([^\n]*)>/gi, (_, attrs) => {
+              const attr = (name) => attrs.match(new RegExp(`\\b${name}="([^"]*)"`))?.[1] ?? '';
+              return ` ${attr('timestamp')} ${attr('author')}: `;
+            })
+            .replace(/<[^>\n]*>/g, ' ')
+        ).replace(/\s+/g, ' ');
+        const at = text.toLowerCase().indexOf(q);
+        if (at < 0) continue;
+        const start = Math.max(0, at - 40);
+        matches.push({ id: d.id, snippet: `${start > 0 ? '…' : ''}${text.slice(start, at + q.length + 60).trim()}…` });
+        if (matches.length >= 100) break;
+      }
+      res.json({ matches });
+    } catch (err) {
+      console.error('[dashboard] log search failed:', err.message);
+      res.status(500).json({ error: 'could not search the logs' });
     }
   });
 

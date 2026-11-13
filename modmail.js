@@ -13,6 +13,10 @@ const {
   MessageFlags,
   ActivityType,
   SlashCommandBuilder,
+  StringSelectMenuBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
 } = require('discord.js');
 const zlib = require('zlib');
 const { FieldValue } = require('firebase-admin/firestore');
@@ -27,6 +31,21 @@ const DURATION_LIMITS = {
   autoclose: [600, 30 * 86400],
   reminder: [300, 7 * 86400],
 };
+
+// fills {user}, {userid}, {staff}, {server}, {ticket} and {membercount} in a message.
+// each is optional: one with nothing to fill it reads as a plain word, like "staff"
+const VARIABLES = ['user', 'userid', 'staff', 'server', 'ticket', 'membercount'];
+function fillvars(text, { user, staff, guild, channel } = {}) {
+  const values = {
+    user: user?.username,
+    userid: user?.id,
+    staff: staff?.username,
+    server: guild?.name,
+    ticket: channel?.name,
+    membercount: guild?.memberCount?.toLocaleString('en'),
+  };
+  return String(text ?? '').replace(/\{(\w+)\}/g, (whole, name) => (VARIABLES.includes(name) ? values[name] ?? name : whole));
+}
 
 // true while the server's away hours ("22:00-08:00", in its time zone) are running
 function isaway(settings, now = new Date()) {
@@ -93,6 +112,9 @@ const defaultsettings = {
   confirmticket: 'off',
   confirmmessage: 'you are about to open a ticket with the staff team. do you want to continue?',
   autoclose: 0, // seconds with no user message or staff reply before a ticket closes itself
+  topics: 'off', // on: users pick a topic from a menu before a ticket opens
+  topicprompt: 'what is your ticket about?',
+  topiclist: [], // [{ id, name, emoji, categoryid, message }]. an empty categoryid uses the main category
   paused: 'off', // on: no new tickets open, open ones keep working
   pausemessage: 'we are not taking new tickets right now. please try again later.',
   awayhours: '', // "22:00-08:00" in timezone, empty is off
@@ -590,8 +612,11 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     return null;
   }
 
-  async function createTicketForUser(guild, user, settings, knownMember = null) {
+  // topic: the one the user picked from the topics menu, or null
+  async function createTicketForUser(guild, user, settings, knownMember = null, topic = null) {
     if (!settings.modcategoryid) return null;
+    // a topic's category is used only while it still exists, so a deleted one cannot stop tickets opening
+    const parent = topic?.categoryid && guild.channels.cache.get(topic.categoryid)?.type === ChannelType.GuildCategory ? topic.categoryid : settings.modcategoryid;
 
     let channelName = user.username.toLowerCase();
     if (settings.channelname === 'userid') channelName = user.id;
@@ -615,7 +640,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       guild.channels.create({
         name: channelName,
         type: ChannelType.GuildText,
-        parent: settings.modcategoryid,
+        parent,
         topic: `modmail ticket | user: ${user.tag.toLowerCase()} (${user.id})`,
       }),
     ]);
@@ -628,6 +653,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     activetickets.set(user.id, modchannel.id);
 
     const creationSentence =
+      (topic ? `topic: **${topic.name}**\n\n` : '') +
       `<@${user.id}> joined discord <t:${discordJoinedUnix}:R>, ` +
       `joined the server ${serverJoinedUnix ? `<t:${serverJoinedUnix}:R>` : 'n/a'}, ` +
       `and has **${ticketCount}** past ticket${ticketCount === 1 ? '' : 's'} in this server.\n\n` +
@@ -641,7 +667,9 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       .setTimestamp();
 
     const staffPing = (settings.staffroles || []).map((id) => `<@&${id}>`).join(' ');
-    const openEmbed = buildstandardembed(client.user, settings.openmessage, settings.colors.alert);
+    // a topic with its own message sends that instead of the server's open message
+    const vars = { user, guild, channel: modchannel };
+    const openEmbed = buildstandardembed(client.user, fillvars(topic?.message || settings.openmessage, vars), settings.colors.alert);
 
     // the ticket record, the staff card and the user's confirmation go out together. the card is awaited here
     // so the user's own message, which is relayed next, lands below it.
@@ -652,11 +680,14 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         createdat: new Date(),
         status: 'open',
         subscribers: [],
+        ...(topic ? { topic: topic.name } : {}),
       }),
       modchannel.send({ content: staffPing.length > 0 ? staffPing : undefined, embeds: [creationEmbed] }),
       user
         .send({ embeds: [openEmbed] })
-        .then(() => isaway(settings) && user.send({ embeds: [buildstandardembed(client.user, settings.awaymessage, settings.colors.alert)] }))
+        .then(
+          () => isaway(settings) && user.send({ embeds: [buildstandardembed(client.user, fillvars(settings.awaymessage, vars), settings.colors.alert)] })
+        )
         .catch(() => null),
     ]);
     updatePublicStats(db);
@@ -783,7 +814,45 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     if (closedAt && Date.now() - closedAt.getTime() > 7 * 86400 * 1000) return finish('this rating has expired.');
 
     await ref.update({ rating: score, ratedat: new Date() });
-    return finish(`thank you! you rated this ticket **${score}/5**.`);
+    const comment = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`ratecomment:${ticketId}`).setLabel('add a comment').setStyle(ButtonStyle.Secondary)
+    );
+    return interaction.update({
+      embeds: [buildstandardembed(client.user, `thank you! you rated this ticket **${score}/5**.`, settings.colors.alert)],
+      components: [comment],
+    });
+  }
+
+  // the optional comment after a rating: the button opens a text box, and sending the box saves it once
+  async function onratecomment(interaction) {
+    const settings = await getsettings();
+    const ticketId = interaction.customId.split(':')[1];
+    const ref = /^\d{17,20}$/.test(ticketId || '') ? db.collection('tickets').doc(ticketId) : null;
+    const ticket = ref ? (await ref.get()).data() : null;
+    const done = (text) => {
+      const payload = { embeds: [buildstandardembed(client.user, text, settings.colors.alert)], components: [] };
+      return (interaction.isFromMessage?.() || interaction.isButton() ? interaction.update(payload) : interaction.reply(payload)).catch(() => null);
+    };
+    if (!ticket || ticket.guildid !== guildId || ticket.userid !== interaction.user.id || !ticket.rating) {
+      return interaction.reply({ content: 'this comment box is no longer available.', flags: MessageFlags.Ephemeral }).catch(() => null);
+    }
+    if (ticket.ratingcomment) return done(`thank you! you rated this ticket **${ticket.rating}/5** and left a comment.`);
+
+    if (interaction.isButton()) {
+      const box = new TextInputBuilder()
+        .setCustomId('comment')
+        .setLabel('anything you want to tell us?')
+        .setStyle(TextInputStyle.Paragraph)
+        .setMaxLength(500)
+        .setRequired(true);
+      const modal = new ModalBuilder().setCustomId(`ratecomment:${ticketId}`).setTitle('your feedback').addComponents(new ActionRowBuilder().addComponents(box));
+      return interaction.showModal(modal).catch(() => null);
+    }
+
+    const text = interaction.fields.getTextInputValue('comment').trim().slice(0, 500);
+    if (!text) return done(`thank you! you rated this ticket **${ticket.rating}/5**.`);
+    await ref.update({ ratingcomment: text, commentedat: new Date() });
+    return done(`thank you! you rated this ticket **${ticket.rating}/5** and left a comment.`);
   }
 
   async function sendreplytouser(targetuser, moderator, text, attachmentUrl, colorHex, footerText, files = []) {
@@ -860,22 +929,65 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   }
 
   // holds the user's messages and asks "open a ticket?". the buttons are handled by onticketconfirm
-  async function askticketconfirm(message, settings) {
+  // keeps a message until the user answers the open ticket question or picks a topic. true when they still need asking
+  function holdpending(message) {
     const now = Date.now();
     let pending = pendingtickets.get(message.author.id);
     if (!pending || now - pending.at > PENDING_MS) pending = { messages: [], at: now, prompted: false };
     if (pending.messages.length < 10) pending.messages.push(message);
     if (pendingtickets.size > 5000) pendingtickets.clear();
     pendingtickets.set(message.author.id, pending);
-    if (pending.prompted) return;
+    if (pending.prompted) return false;
     pending.prompted = true;
+    return true;
+  }
 
+  async function askticketconfirm(message, settings) {
+    if (!holdpending(message)) return;
     const row = new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId('openticket:yes').setLabel('open ticket').setStyle(ButtonStyle.Success),
       new ButtonBuilder().setCustomId('openticket:no').setLabel('cancel').setStyle(ButtonStyle.Secondary)
     );
-    const embed = buildstandardembed(client.user, settings.confirmmessage || defaultsettings.confirmmessage, settings.colors.alert);
-    await message.channel.send({ embeds: [embed], components: [row] }).catch(() => null);
+    const text = fillvars(settings.confirmmessage || defaultsettings.confirmmessage, { user: message.author, guild: client.guilds.cache.get(guildId) });
+    await message.channel.send({ embeds: [buildstandardembed(client.user, text, settings.colors.alert)], components: [row] }).catch(() => null);
+  }
+
+  const topicsenabled = (settings) => settings.topics === 'on' && Array.isArray(settings.topiclist) && settings.topiclist.length > 0;
+
+  // the topics menu. picking one opens the ticket, so it also stands in for the open ticket question
+  async function asktopic(message, settings) {
+    if (!holdpending(message)) return;
+    const menu = new StringSelectMenuBuilder()
+      .setCustomId('tickettopic')
+      .setPlaceholder('choose a topic')
+      .addOptions(settings.topiclist.slice(0, 25).map((t) => ({ label: t.name.slice(0, 100), value: t.id, ...(t.emoji ? { emoji: t.emoji } : {}) })));
+    const text = fillvars(settings.topicprompt || defaultsettings.topicprompt, { user: message.author, guild: client.guilds.cache.get(guildId) });
+    const sent = await message.channel
+      .send({ embeds: [buildstandardembed(client.user, text, settings.colors.alert)], components: [new ActionRowBuilder().addComponents(menu)] })
+      .catch(() => null);
+    // a topic discord will not accept (a bad emoji, say) must not stop the ticket, so it opens without a topic
+    if (!sent) {
+      const pending = pendingtickets.get(message.author.id);
+      pendingtickets.delete(message.author.id);
+      for (const msg of pending?.messages ?? [message]) await handleDM(msg, { confirmed: true });
+    }
+  }
+
+  async function onticketopic(interaction) {
+    const settings = await getsettings();
+    const pending = pendingtickets.get(interaction.user.id);
+    const topic = (settings.topiclist || []).find((t) => t.id === interaction.values?.[0]);
+    const answer = (text) =>
+      interaction.update({ embeds: [buildstandardembed(client.user, text, settings.colors.alert)], components: [] }).catch(() => null);
+
+    if (!pending || Date.now() - pending.at > PENDING_MS) {
+      pendingtickets.delete(interaction.user.id);
+      return answer('this request expired. send your message again to open a ticket.');
+    }
+    if (!topic) return answer('that topic is no longer available. send your message again to choose another.');
+    pendingtickets.delete(interaction.user.id);
+    await answer(`opening a **${topic.name}** ticket...`);
+    for (const msg of pending.messages) await handleDM(msg, { confirmed: true, topic });
   }
 
   async function onticketconfirm(interaction) {
@@ -892,14 +1004,15 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     for (const msg of pending.messages) await handleDM(msg, { confirmed: true });
   }
 
-  async function handleDM(message, { confirmed = false } = {}) {
+  async function handleDM(message, { confirmed = false, topic = null } = {}) {
     const settings = await getsettings();
+    const vars = { user: message.author, guild: client.guilds.cache.get(guildId) };
 
     const block = await isblocked(message.author.id);
     if (block) {
       const until = blockends(block);
       const text =
-        settings.blockmessage +
+        fillvars(settings.blockmessage, vars) +
         (block.reason ? `\n**reason:** ${block.reason}` : '') +
         (until ? `\n**ends:** <t:${Math.floor(until / 1000)}:R>` : '');
       return message.channel.send({ embeds: [buildstandardembed(client.user, text, settings.colors.alert)] });
@@ -932,20 +1045,22 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       if (!member) return { notMember: true };
       const refused = ticketgate(message.author, member, settings);
       if (refused) return { refused };
-      if (settings.paused === 'on') return { refused: settings.pausemessage };
+      if (settings.paused === 'on') return { refused: fillvars(settings.pausemessage, vars) };
       const max = Number(settings.maxtickets) || 0;
       if (max) {
         const open = await db.collection('tickets').where('guildid', '==', guildId).where('status', '==', 'open').count().get().catch(() => null);
         if (open && open.data().count >= max) return { refused: 'too many tickets are open right now. please try again later.' };
       }
+      if (!confirmed && topicsenabled(settings)) return { topic: true };
       if (settings.confirmticket === 'on' && !confirmed) return { confirm: true };
-      return { channel: await createTicketForUser(guild, message.author, settings, member), fresh: true };
+      return { channel: await createTicketForUser(guild, message.author, settings, member, topic), fresh: true };
     });
     if (opened.notMember) return message.channel.send('you must be a member of the server to open a ticket.');
     if (opened.refused) {
       if (settings.notsentemoji) await message.react(settings.notsentemoji).catch(() => null);
       return message.channel.send({ embeds: [buildstandardembed(client.user, opened.refused, settings.colors.alert)] });
     }
+    if (opened.topic) return asktopic(message, settings);
     if (opened.confirm) return askticketconfirm(message, settings);
     const modchannel = opened.channel;
     if (modchannel && settings.typing === 'on') modchannel.sendTyping().catch(() => null);
@@ -1048,6 +1163,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           pause: 'pausemessage',
           away: 'awaymessage',
           reminder: 'remindermessage',
+          topic: 'topicprompt',
         };
         if (!validTypes[targetType] || !newMsg) {
           await usage('config error', `usage: \`${p}config response <${Object.keys(validTypes).join('|')}> <new message>\``);
@@ -1223,7 +1339,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       }
 
       // on/off switches: leave alerts are on until turned off, auto-anonymous replies are off until turned on
-      const switches = { leavealert: 'leavealert', anonymous: 'anonymous', typing: 'typing', pause: 'paused' };
+      const switches = { leavealert: 'leavealert', anonymous: 'anonymous', typing: 'typing', pause: 'paused', topics: 'topics' };
       if (switches[sub]) {
         const key = switches[sub];
         const choice = { on: 'on', enable: 'on', off: 'off', disable: 'off' }[args[1]?.toLowerCase()];
@@ -1244,6 +1360,10 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
             choice === 'on'
               ? `new tickets **paused**. open tickets keep working. change the reply with \`${p}config response pause <message>\`.`
               : 'new tickets **unpaused**.',
+          topics:
+            choice === 'on'
+              ? `topics menu **on**${topicsenabled({ ...settings, topics: 'on' }) ? '' : '. add topics on the dashboard so the menu has something to show'}.`
+              : 'topics menu **off**.',
         }[sub];
         await usage('configuration updated', text);
         return true;
@@ -1368,6 +1488,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           `• \`${p}config ratings <on|off>\`\n` +
           `• \`${p}config leavealert <on|off>\`\n` +
           `• \`${p}config typing <on|off>\` (typing indicator)\n` +
+          `• \`${p}config topics <on|off>\` (topics menu. topics are added on the dashboard)\n` +
           `• \`${p}config pause <on|off>\` (stop new tickets)\n` +
           `• \`${p}config away <22:00-08:00|off>\` (away hours)\n` +
           `• \`${p}config timezone <Europe/London>\`\n` +
@@ -1999,7 +2120,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       textContent = textContent.replace('-close', '');
     }
 
-    textContent = textContent.trim();
+    textContent = fillvars(textContent.trim(), { user: targetuser, staff: message.author, guild: message.guild, channel: message.channel });
     const { imageUrl: attachmentUrl, files } = splitattachments(message);
 
     if (textContent.length > 0 || attachmentUrl || files.length > 0) {
@@ -2344,7 +2465,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
     const userflow = async () => {
       if (silent) return; // -silent closes without telling the user or asking for a rating
-      const userCloseEmbed = buildstandardembed(client.user, settings.closemessage, settings.colors.alert);
+      const closeText = fillvars(settings.closemessage, { user: targetUser, staff: moderator, guild: channel.guild, channel });
+      const userCloseEmbed = buildstandardembed(client.user, closeText, settings.colors.alert);
       await targetUser.send({ embeds: [userCloseEmbed] }).catch(() => {});
       await askforrating(channel.id, targetUser, settings);
     };
@@ -2429,6 +2551,8 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     if (stopped) return;
     if (interaction.isButton() && interaction.customId.startsWith('rate:')) return onrating(interaction);
     if (interaction.isButton() && interaction.customId.startsWith('openticket:')) return onticketconfirm(interaction);
+    if (interaction.isStringSelectMenu() && interaction.customId === 'tickettopic') return onticketopic(interaction);
+    if ((interaction.isButton() || interaction.isModalSubmit()) && interaction.customId.startsWith('ratecomment:')) return onratecomment(interaction);
     if (!interaction.isChatInputCommand() || interaction.commandName !== 'status') return;
     if (interaction.guildId !== guildId) return;
 
@@ -2643,4 +2767,4 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   return { client, guildId, start, stop };
 }
 
-module.exports = { createModmailInstance, statusCommandJSON, NOTE_MAX_LENGTH, DURATION_LIMITS, isaway };
+module.exports = { createModmailInstance, statusCommandJSON, NOTE_MAX_LENGTH, DURATION_LIMITS, isaway, fillvars, VARIABLES };
