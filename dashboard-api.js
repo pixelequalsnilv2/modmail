@@ -735,7 +735,9 @@ function startDashboardApi({ db, running, support = null, port }) {
     return r.json();
   }
 
-  const toUnix = (ts) => (ts && typeof ts.toMillis === 'function' ? Math.floor(ts.toMillis() / 1000) : null);
+  // firestore returns a Timestamp; a plain Date is accepted too
+  const toUnix = (ts) =>
+    ts && typeof ts.toMillis === 'function' ? Math.floor(ts.toMillis() / 1000) : ts instanceof Date ? Math.floor(ts.getTime() / 1000) : null;
 
   function checkExpires(value) {
     const expires = Number(value);
@@ -1614,14 +1616,19 @@ function startDashboardApi({ db, running, support = null, port }) {
     const id = req.license.id;
     try {
       const snap = await db.collection('blocks').where('guildid', '==', id).get();
-      const rows = snap.docs.map((d) => {
-        const x = d.data();
-        return {
-          userid: String(x.userid || d.id.slice(id.length + 1)),
-          blockedby: x.blockedby ? String(x.blockedby) : null,
-          blockedat: toUnix(x.blockedat),
-        };
-      });
+      // a block whose time has run out no longer stops anyone, so it is left off the list
+      const rows = snap.docs
+        .map((d) => {
+          const x = d.data();
+          return {
+            userid: String(x.userid || d.id.slice(id.length + 1)),
+            blockedby: x.blockedby ? String(x.blockedby) : null,
+            blockedat: toUnix(x.blockedat),
+            reason: typeof x.reason === 'string' ? x.reason : '',
+            until: toUnix(x.until),
+          };
+        })
+        .filter((r) => !r.until || r.until > unixNow());
       const profiles = await resolveUsers([...new Set(rows.flatMap((r) => [r.userid, r.blockedby]).filter((v) => v && isSnowflake(v)))]);
       const entries = rows
         .sort((a, b) => (b.blockedat || 0) - (a.blockedat || 0))
@@ -1629,6 +1636,8 @@ function startDashboardApi({ db, running, support = null, port }) {
           user: profileOf(profiles, r.userid),
           blockedby: r.blockedby ? profileOf(profiles, r.blockedby) : null,
           blockedat: r.blockedat,
+          reason: r.reason,
+          until: r.until,
         }));
       res.json({ entries });
     } catch (err) {
@@ -1642,12 +1651,21 @@ function startDashboardApi({ db, running, support = null, port }) {
     const userId = String(req.body?.userId ?? '').trim();
     if (!isSnowflake(userId)) return res.status(400).json({ error: 'that is not a valid discord user id' });
     if (userId === req.discord.user.id) return res.status(400).json({ error: 'you cannot block yourself' });
+    // seconds 0 blocks forever. otherwise from a minute up to a year
+    const seconds = req.body?.seconds ?? 0;
+    if (!Number.isInteger(seconds) || (seconds !== 0 && (seconds < 60 || seconds > 365 * 86400))) {
+      return res.status(400).json({ error: 'block time must be between a minute and a year, or forever' });
+    }
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (reason.length > 200) return res.status(400).json({ error: 'the reason can be up to 200 characters' });
     try {
       await db.collection('blocks').doc(`${id}_${userId}`).set({
         guildid: id,
         userid: userId,
         blockedby: req.discord.user.id,
         blockedat: new Date(),
+        reason,
+        until: seconds ? new Date(Date.now() + seconds * 1000) : null,
       });
       const profiles = await resolveUsers([userId]);
       logAction(id, req, 'user blocked', profiles.get(userId)?.displayName ? `${profiles.get(userId).displayName} (${userId})` : userId);

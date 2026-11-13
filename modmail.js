@@ -375,7 +375,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   const unsubscribes = [];
   let settingsCache = null;
   let settingsCacheAt = 0;
-  const blockedusers = new Set(); // user ids blocked from modmail in this server
+  const blockedusers = new Map(); // user id -> block doc, for users blocked from modmail in this server
   let titlesCache = null; // shortcut name -> target
   let titlesCacheAt = 0;
   let messagesCache = null; // saved message name -> its doc
@@ -414,7 +414,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     });
     watch('blocks', db.collection('blocks').where('guildid', '==', guildId), (snap) => {
       blockedusers.clear();
-      snap.forEach((d) => blockedusers.add(String(d.data().userid || d.id.slice(guildId.length + 1))));
+      snap.forEach((d) => blockedusers.set(String(d.data().userid || d.id.slice(guildId.length + 1)), d.data()));
     });
     watch('titles', db.collection('titles').where('guildid', '==', guildId), (snap) => {
       titlesCache = new Map(snap.docs.map((d) => [d.id.slice(guildId.length + 1), d.data().target]));
@@ -467,10 +467,40 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     settingsCache = null;
   }
 
+  // when a block ends, in ms, or null for forever. firestore gives a Timestamp, a fresh write a Date
+  const blockends = (block) => block.until?.toMillis?.() ?? (block.until instanceof Date ? block.until.getTime() : null);
+
+  // the user's block, or null. a block whose time has run out counts as gone and is removed
   async function isblocked(userId) {
-    if (live.blocks) return blockedusers.has(String(userId));
-    return (await db.collection('blocks').doc(`${guildId}_${userId}`).get()).exists;
+    const ref = db.collection('blocks').doc(`${guildId}_${userId}`);
+    const block = live.blocks ? blockedusers.get(String(userId)) : (await ref.get()).data();
+    if (!block) return null;
+    const until = blockends(block);
+    if (until && until <= Date.now()) {
+      await ref.delete().catch(() => null);
+      return null;
+    }
+    return block;
   }
+
+  // blocks a user from opening tickets. seconds 0 is forever, reason may be empty
+  async function blockuser(userId, by, { seconds = 0, reason = '' } = {}) {
+    await db
+      .collection('blocks')
+      .doc(`${guildId}_${userId}`)
+      .set({
+        guildid: guildId,
+        userid: userId,
+        blockedby: by,
+        blockedat: new Date(),
+        reason: reason.slice(0, 200),
+        until: seconds ? new Date(Date.now() + seconds * 1000) : null,
+      });
+  }
+
+  // "for 7 days: spamming" style text for a block, used in replies to staff and in the message to the user
+  const blockdetails = (seconds, reason) =>
+    `${seconds ? ` for **${formatduration(seconds)}**` : ''}${reason ? `. reason: ${reason}` : ''}`;
 
   async function getsavedmessage(name) {
     if (live.messages && messagesCache) return messagesCache.get(name) ?? null;
@@ -865,9 +895,14 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   async function handleDM(message, { confirmed = false } = {}) {
     const settings = await getsettings();
 
-    if (await isblocked(message.author.id)) {
-      const blockEmbed = buildstandardembed(client.user, settings.blockmessage, settings.colors.alert);
-      return message.channel.send({ embeds: [blockEmbed] });
+    const block = await isblocked(message.author.id);
+    if (block) {
+      const until = blockends(block);
+      const text =
+        settings.blockmessage +
+        (block.reason ? `\n**reason:** ${block.reason}` : '') +
+        (until ? `\n**ends:** <t:${Math.floor(until / 1000)}:R>` : '');
+      return message.channel.send({ embeds: [buildstandardembed(client.user, text, settings.colors.alert)] });
     }
 
     // messages already accepted before the "open ticket?" question are not held back again
@@ -1491,16 +1526,14 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     if (command === 'block') {
       const targetUserId = args[0]?.replace(/[<@!>]/g, '');
       if (!/^\d{17,20}$/.test(targetUserId || '')) {
-        await usage('block error', `usage: \`${p}block <user_id>\``);
+        await usage('block error', `usage: \`${p}block <user_id> [time] [reason]\` (for example \`${p}block 123 7d spamming\`. no time blocks forever)`);
         return true;
       }
-      await db.collection('blocks').doc(`${guildId}_${targetUserId}`).set({
-        guildid: guildId,
-        userid: targetUserId,
-        blockedby: message.author.id,
-        blockedat: new Date(),
-      });
-      await usage('user blocked', `user <@${targetUserId}> has been blocked from modmail in this server.`);
+      // the word after the user is a time when it reads as one, otherwise it is the start of the reason
+      const seconds = args[1] ? parseduration(args[1]) : null;
+      const reason = args.slice(seconds ? 2 : 1).join(' ').trim();
+      await blockuser(targetUserId, message.author.id, { seconds: seconds || 0, reason });
+      await usage('user blocked', `user <@${targetUserId}> has been blocked from modmail in this server${blockdetails(seconds, reason)}.`);
       return true;
     }
 
@@ -1753,6 +1786,10 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       template = template.replace(/-removerole\s+\d{17,19}/gi, '');
       template = template.replace(/-category(?:\s+\d{17,19})?/gi, '');
       template = template.replace(/-scheduleclose\s+\d+m?/gi, '');
+      template = template.replace(/-rename\s+\S+/gi, '');
+      template = template.replace(/-ping\s+\d{17,19}/gi, '');
+      template = template.replace(/-block(?:\s+\d+[smhdw]\b)?/gi, '');
+      template = template.replace(/-silent\b/gi, '');
       template = template.replace(/-close/gi, '');
 
       template = template.trim();
@@ -1943,6 +1980,20 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       textContent = textContent.replace(schedulematch[0], '');
     }
 
+    // -rename <name>, -ping <role id> (any number), -block [time] and -silent
+    const renamematch = textContent.match(/-rename\s+(\S+)/i);
+    const renameTo = renamematch ? renamematch[1].toLowerCase().slice(0, 100) : null;
+    if (renamematch) textContent = textContent.replace(renamematch[0], '');
+    const pings = [];
+    for (const m of textContent.matchAll(/-ping\s+(\d{17,19})/gi)) {
+      pings.push(m[1]);
+      textContent = textContent.replace(m[0], '');
+    }
+    const blockmatch = textContent.match(/-block(?:\s+(\d+[smhdw])\b)?/i);
+    if (blockmatch) textContent = textContent.replace(blockmatch[0], '');
+    const silent = /-silent\b/i.test(textContent);
+    textContent = textContent.replace(/-silent\b/gi, '');
+
     if (textContent.includes('-close')) {
       shouldclose = true;
       textContent = textContent.replace('-close', '');
@@ -1992,6 +2043,35 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       }
     }
 
+    const note = (title, text) => message.channel.send({ embeds: [buildconfigembed(title, text, settings.colors.alert)] }).catch(() => null);
+
+    if (renameTo) {
+      const renamed = await message.channel.setName(renameTo).then(() => true).catch(() => false);
+      await note(renamed ? 'ticket renamed' : 'rename error', renamed ? `ticket channel renamed to **${renameTo}**` : 'could not rename the channel. the bot needs the **manage channels** permission.');
+    }
+
+    // a role is only pinged when it allows mentions, or the person has permission to mention any role. never @everyone.
+    for (const roleId of pings) {
+      const role = roleId === message.guild.id ? null : await message.guild.roles.fetch(roleId).catch(() => null);
+      if (!role || !(role.mentionable || member.permissions.has(PermissionsBitField.Flags.MentionEveryone))) {
+        await note('ping not sent', `you cannot ping that role from a saved message.`);
+        continue;
+      }
+      await message.channel.send({ content: `<@&${roleId}>`, allowedMentions: { roles: [roleId] } }).catch(() => null);
+    }
+
+    // blocking follows the same rule as ?block: administrators only
+    if (blockmatch) {
+      if (!member.permissions.has(PermissionsBitField.Flags.Administrator)) {
+        await note('user not blocked', 'only administrators can block users, so -block was skipped.');
+      } else {
+        const seconds = blockmatch[1] ? parseduration(blockmatch[1]) : 0;
+        const reason = 'blocked from a ticket with a saved message';
+        await blockuser(targetuser.id, message.author.id, { seconds, reason });
+        await note('user blocked', `blocked <@${targetuser.id}> from modmail${blockdetails(seconds, '')}.`);
+      }
+    }
+
     if (newcategoryid) {
       await message.channel.setParent(newcategoryid).catch(() => null);
       await db.collection('tickets').doc(message.channel.id).update({ categoryid: newcategoryid }).catch(() => null);
@@ -2006,7 +2086,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       });
       const timeout = setTimeout(() => {
         scheduledCloses.delete(message.channel.id);
-        closeticket(message.channel, targetuser, settings, message.author).catch((e) => console.error(e));
+        closeticket(message.channel, targetuser, settings, message.author, { silent }).catch((e) => console.error(e));
       }, delayms);
       scheduledCloses.set(message.channel.id, timeout);
       return;
@@ -2014,7 +2094,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
     if (shouldclose) {
       cancelscheduledclose(message.channel);
-      await closeticket(message.channel, targetuser, settings, message.author);
+      await closeticket(message.channel, targetuser, settings, message.author, { silent });
     }
   }
 
@@ -2184,7 +2264,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     console.log(`[${guildId}] [transcript] saved ${ticketId}`);
   }
 
-  async function closeticket(channel, targetUser, settings, moderator) {
+  async function closeticket(channel, targetUser, settings, moderator, { silent = false } = {}) {
     cancelscheduledclose(channel);
 
     let messages = [];
@@ -2263,6 +2343,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     };
 
     const userflow = async () => {
+      if (silent) return; // -silent closes without telling the user or asking for a rating
       const userCloseEmbed = buildstandardembed(client.user, settings.closemessage, settings.colors.alert);
       await targetUser.send({ embeds: [userCloseEmbed] }).catch(() => {});
       await askforrating(channel.id, targetUser, settings);
