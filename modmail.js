@@ -2094,6 +2094,11 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         timestamp: msg.createdAt,
         content: combinedContent.trim(),
         attachments,
+        // [emoji, count]. a custom emoji is kept as <:name:id> so the website can show its picture
+        reactions: [...(msg.reactions?.cache?.values() ?? [])].map((r) => [
+          r.emoji.id ? `<${r.emoji.animated ? 'a' : ''}:${r.emoji.name}:${r.emoji.id}>` : r.emoji.name,
+          r.count,
+        ]),
       });
     }
 
@@ -2163,7 +2168,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       const avatar = escapeTranscript(msg.avatarURL || 'https://cdn.discordapp.com/embed/avatars/0.png');
       const timestamp = msg.timestamp ? new Date(msg.timestamp).toLocaleString() : 'unknown';
 
-      mdxContent += `<DiscordMessage author="${authorName}" avatar="${avatar}" bot={${Boolean(msg.isBot)}} internal={${Boolean(msg.isInternal)}}${msg.route ? ` route="${msg.route}"` : ''} timestamp="${timestamp}">\n`;
+      mdxContent += `<DiscordMessage author="${authorName}" avatar="${avatar}" bot={${Boolean(msg.isBot)}} internal={${Boolean(msg.isInternal)}}${msg.route ? ` route="${msg.route}"` : ''}${msg.reactions?.length ? ` reactions="${escapeTranscript(JSON.stringify(msg.reactions))}"` : ''} timestamp="${timestamp}">\n`;
       if (msg.content) mdxContent += `  ${cleanDiscordText(msg.content).toLowerCase()}\n`;
       for (const att of msg.attachments || []) {
         mdxContent += `  <div className="mt-2"><img src="${escapeTranscript(att)}" alt="attachment" className="max-w-[200px] max-h-[200px] rounded-lg object-contain bg-[#111214]" /></div>\n`;
