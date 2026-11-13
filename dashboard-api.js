@@ -1434,10 +1434,14 @@ function startDashboardApi({ db, running, support = null, port }) {
     next();
   }
 
-  // channel names for showing <#id> mentions. empty while the bot is offline, so the site shows a plain #channel
+  // channel names for showing <#id> mentions, and the server's emojis for the emoji button in editors.
+  // both are empty while the bot is offline, so the site shows a plain #channel and no emoji list
   app.get('/api/servers/:id/channels', auth, serverAccess, (req, res) => {
     const guild = clientFor(req.license.id)?.guilds?.cache?.get(req.license.id);
-    res.json({ channels: guild ? Object.fromEntries(guild.channels.cache.map((c) => [c.id, c.name])) : {} });
+    res.json({
+      channels: guild ? Object.fromEntries(guild.channels.cache.map((c) => [c.id, c.name])) : {},
+      emojis: guild ? guild.emojis.cache.filter((e) => e.available !== false).map((e) => ({ id: e.id, name: e.name, animated: Boolean(e.animated) })) : [],
+    });
   });
 
   // saved messages (the same docs ?message creates: messages/{guildId}_{name})
@@ -2757,13 +2761,19 @@ function startDashboardApi({ db, running, support = null, port }) {
     try {
       const countTickets = (status) => db.collection('tickets').where('status', '==', status).count().get();
       const monthAgo = new Date(Date.now() - 30 * 86400 * 1000);
-      const [wl, bl, keySnap, open, closed, recent] = await Promise.all([
+      // shortcut: the ticket and purchase lists are read in full to count people and money. fine at this size,
+      // move to running totals like stats/public_metrics if either grows into the tens of thousands
+      const [wl, bl, keySnap, open, closed, recent, ticketUsers, purchaseSnap, blocks, metricsSnap] = await Promise.all([
         db.collection('whitelist').get(),
         db.collection('blacklist').get(),
         db.collection('keys').get(),
         countTickets('open'),
         countTickets('closed'),
         db.collection('tickets').where('createdat', '>=', monthAgo).count().get(),
+        db.collection('tickets').select('userid').get(),
+        db.collection('purchases').get(),
+        db.collection('blocks').count().get(),
+        db.collection('stats').doc('public_metrics').get(),
       ]);
 
       const blacklistIds = new Set(bl.docs.map((d) => d.id));
@@ -2793,10 +2803,66 @@ function startDashboardApi({ db, running, support = null, port }) {
         if ((x.uses || 0) < (x.maxuses || 1)) keys.unused += 1;
       });
 
+      // money only counts live orders, so test checkouts never inflate the totals
+      const sales = { orders: 0, revenue: 0, revenue30: 0, refunds: 0, refunded: 0, disputes: 0, discounted: 0, test: 0 };
+      const spend = new Map(); // user id -> { spent, orders }
+      purchaseSnap.docs.forEach((d) => {
+        const p = d.data();
+        if (orderMode(p) === 'test') {
+          sales.test += 1;
+          return;
+        }
+        if (p.disputeid) sales.disputes += 1;
+        if (p.status === 'refunded') {
+          sales.refunds += 1;
+          sales.refunded += Number(p.amount) || 0;
+        }
+        if (p.status !== 'fulfilled') return;
+        const amount = Number(p.amount) || 0;
+        sales.orders += 1;
+        sales.revenue += amount;
+        if ((toUnix(p.paidat || p.createdat) || 0) >= now - 30 * 86400) sales.revenue30 += amount;
+        if (p.discountcode) sales.discounted += 1;
+        if (p.userid) {
+          const s = spend.get(p.userid) || { spent: 0, orders: 0 };
+          s.spent += amount;
+          s.orders += 1;
+          spend.set(p.userid, s);
+        }
+      });
+
+      const serversOf = new Map();
+      wl.docs.forEach((d) => {
+        const owner = d.data().ownerid;
+        if (owner) serversOf.set(owner, (serversOf.get(owner) || 0) + 1);
+      });
+      const topIds = [...new Set([...spend.keys(), ...serversOf.keys()])]
+        .sort((a, b) => (spend.get(b)?.spent || 0) - (spend.get(a)?.spent || 0) || (serversOf.get(b) || 0) - (serversOf.get(a) || 0))
+        .slice(0, 10);
+      const profiles = await resolveUsers(topIds);
+      const topCustomers = topIds.map((id) => ({
+        id,
+        username: profiles.get(id)?.username ?? null,
+        avatarUrl: profiles.get(id)?.avatarUrl ?? avatarUrl({ id }),
+        servers: serversOf.get(id) || 0,
+        spent: spend.get(id)?.spent || 0,
+        orders: spend.get(id)?.orders || 0,
+      }));
+
+      const metricsData = metricsSnap.data() || {};
       res.json({
         licenses,
         owners: owners.size,
+        users: {
+          customers: owners.size,
+          paying: spend.size,
+          ticketUsers: new Set(ticketUsers.docs.map((d) => d.data().userid).filter(Boolean)).size,
+          blocked: blocks.data().count,
+        },
         tickets: { open: open.data().count, closed: closed.data().count, last30: recent.data().count },
+        activity: { messages: Number(metricsData.messagesLogged) || 0, apiRequests: Number(metricsData.apiRequests) || 0, botsRunning: running.size },
+        sales,
+        topCustomers,
         keys,
         blacklisted: bl.size,
       });
