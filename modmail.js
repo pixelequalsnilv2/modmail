@@ -197,7 +197,8 @@ function buildstandardembed(authorUser, messageContent, colorHex, footerText = n
   const embed = new EmbedBuilder()
     .setColor(colorHex)
     .setAuthor({
-      name: (authorUser.tag || authorUser.username).toLowerCase(),
+      // bots show their plain name; the control bot still has an old #number tag
+      name: ((authorUser.bot ? authorUser.username : authorUser.tag) || authorUser.username).toLowerCase(),
       iconURL: authorUser.displayAvatarURL(),
     })
     .setDescription(messageContent && messageContent.length > 0 ? messageContent : '\u200B')
@@ -963,7 +964,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       .addOptions(settings.topiclist.slice(0, 25).map((t) => ({ label: t.name.slice(0, 100), value: t.id, ...(t.description ? { description: t.description.slice(0, 100) } : {}), ...(t.emoji ? { emoji: t.emoji } : {}) })));
     const text = fillvars(settings.topicprompt || defaultsettings.topicprompt, { user: message.author, guild: client.guilds.cache.get(guildId) });
     const sent = await message.channel
-      .send({ embeds: [buildstandardembed(client.user, text, settings.colors.alert)], components: [new ActionRowBuilder().addComponents(menu)] })
+      .send({ embeds: [buildstandardembed(client.user, text, settings.colors.alert).setFooter({ text: client.user.username.toLowerCase(), iconURL: client.user.displayAvatarURL() })], components: [new ActionRowBuilder().addComponents(menu)] })
       .catch(() => null);
     // a topic discord will not accept (a bad emoji, say) must not stop the ticket, so it opens without a topic
     if (!sent) {
