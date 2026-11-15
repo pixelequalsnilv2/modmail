@@ -109,7 +109,7 @@ const SETTINGS_FIELDS = {
   autoclose: { type: 'seconds' },
   topics: { type: 'enum', values: ['on', 'off'] },
   topicprompt: { type: 'text', max: 2000, allowSpaces: true },
-  topiclist: { type: 'topics', max: 10 }, // [{ id, name, emoji, categoryid, message }]
+  topiclist: { type: 'topics', max: 10 }, // [{ id, name, description, emoji, categoryid, message }]
   paused: { type: 'enum', values: ['on', 'off'] },
   pausemessage: { type: 'text', max: 2000, allowSpaces: true },
   awayhours: { type: 'hours' }, // "HH:MM-HH:MM", empty is off
@@ -635,12 +635,14 @@ function startDashboardApi({ db, running, support = null, port }) {
           const emoji = typeof t?.emoji === 'string' ? t.emoji.trim() : '';
           const categoryid = typeof t?.categoryid === 'string' ? t.categoryid.trim() : '';
           const message = typeof t?.message === 'string' ? t.message.trim() : '';
+          const description = typeof t?.description === 'string' ? t.description.trim() : '';
+          if (description.length > 100) return bad(`the description for ${name} is too long (max 100)`);
           if (!name || name.length > 50) return bad('every topic needs a name of up to 50 characters');
           if (emoji && !/^<a?:\w{2,32}:\d{17,21}>$/.test(emoji) && (emoji.length > 16 || /[\s\w]/.test(emoji))) return bad(`the emoji for ${name} is not a single emoji`);
           if (categoryid && !isSnowflake(categoryid)) return bad(`the category for ${name} must be a discord id`);
           if (message.length > 2000) return bad(`the message for ${name} is too long (max 2000)`);
           const id = typeof t?.id === 'string' && /^[a-z0-9]{1,20}$/.test(t.id) ? t.id : crypto.randomBytes(4).toString('hex');
-          topics.push({ id, name, emoji, categoryid, message });
+          topics.push({ id, name, description, emoji, categoryid, message });
         }
         if (new Set(topics.map((t) => t.id)).size !== topics.length) return bad('two topics have the same id');
         patch[key] = topics;

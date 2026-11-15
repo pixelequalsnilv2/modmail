@@ -114,7 +114,7 @@ const defaultsettings = {
   autoclose: 0, // seconds with no user message or staff reply before a ticket closes itself
   topics: 'off', // on: users pick a topic from a menu before a ticket opens
   topicprompt: 'what is your ticket about?',
-  topiclist: [], // [{ id, name, emoji, categoryid, message }]. an empty categoryid uses the main category
+  topiclist: [], // [{ id, name, description, emoji, categoryid, message }]. an empty categoryid uses the main category
   paused: 'off', // on: no new tickets open, open ones keep working
   pausemessage: 'we are not taking new tickets right now. please try again later.',
   awayhours: '', // "22:00-08:00" in timezone, empty is off
@@ -960,7 +960,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     const menu = new StringSelectMenuBuilder()
       .setCustomId('tickettopic')
       .setPlaceholder('choose a topic')
-      .addOptions(settings.topiclist.slice(0, 25).map((t) => ({ label: t.name.slice(0, 100), value: t.id, ...(t.emoji ? { emoji: t.emoji } : {}) })));
+      .addOptions(settings.topiclist.slice(0, 25).map((t) => ({ label: t.name.slice(0, 100), value: t.id, ...(t.description ? { description: t.description.slice(0, 100) } : {}), ...(t.emoji ? { emoji: t.emoji } : {}) })));
     const text = fillvars(settings.topicprompt || defaultsettings.topicprompt, { user: message.author, guild: client.guilds.cache.get(guildId) });
     const sent = await message.channel
       .send({ embeds: [buildstandardembed(client.user, text, settings.colors.alert)], components: [new ActionRowBuilder().addComponents(menu)] })
