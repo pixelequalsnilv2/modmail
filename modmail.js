@@ -964,7 +964,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       .addOptions(settings.topiclist.slice(0, 25).map((t) => ({ label: t.name.slice(0, 100), value: t.id, ...(t.description ? { description: t.description.slice(0, 100) } : {}), ...(t.emoji ? { emoji: t.emoji } : {}) })));
     const text = fillvars(settings.topicprompt || defaultsettings.topicprompt, { user: message.author, guild: client.guilds.cache.get(guildId) });
     const sent = await message.channel
-      .send({ embeds: [buildstandardembed(client.user, text, settings.colors.alert).setFooter({ text: client.user.username.toLowerCase(), iconURL: client.user.displayAvatarURL() })], components: [new ActionRowBuilder().addComponents(menu)] })
+      .send({ embeds: [buildstandardembed(client.user, text, settings.colors.alert).setAuthor(null).setFooter({ text: client.user.username.toLowerCase(), iconURL: client.user.displayAvatarURL() })], components: [new ActionRowBuilder().addComponents(menu)] })
       .catch(() => null);
     // a topic discord will not accept (a bad emoji, say) must not stop the ticket, so it opens without a topic
     if (!sent) {
