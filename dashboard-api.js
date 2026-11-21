@@ -4419,7 +4419,9 @@ function startDashboardApi({ db, running, support = null, port }) {
   });
 
   // this machine only: cloudflared runs here too, so the tunnel is the one way in
-  const server = app.listen(listenPort, '127.0.0.1', () => console.log(`[dashboard] api listening on 127.0.0.1:${listenPort}`));
+  // cloudflared may dial localhost as ::1, so DASHBOARD_HOST=::1 covers machines where that happens
+  const listenHost = (process.env.DASHBOARD_HOST || '127.0.0.1').trim();
+  const server = app.listen(listenPort, listenHost, () => console.log(`[dashboard] api listening on ${listenHost}:${listenPort}`));
   return server;
 }
 
