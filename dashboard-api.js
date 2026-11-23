@@ -249,7 +249,10 @@ function startDashboardApi({ db, running, support = null, port }) {
   // stripe signs the exact bytes it sends, so this one route has to run before the body is parsed
   app.post('/api/stripe/webhook', express.raw({ type: () => true, limit: '256kb' }), (req, res) => handleStripeEvent(req, res));
 
-  app.use(express.json({ limit: '16kb' }));
+  // the bot profile route carries an avatar and a banner as base64, everything else stays small
+  const smallJson = express.json({ limit: '16kb' });
+  const imageJson = express.json({ limit: '24mb' });
+  app.use((req, res, next) => (/^\/api\/servers\/\d+\/profile$/.test(req.path) ? imageJson : smallJson)(req, res, next));
 
   /* ---------------- discord helpers ---------------- */
 
@@ -1920,6 +1923,84 @@ function startDashboardApi({ db, running, support = null, port }) {
       res.status(500).json({ error: 'could not restart the bot' });
     } finally {
       restarting.delete(id);
+    }
+  });
+
+  /* ---------------- bot profile (dashboard only) ---------------- */
+
+  const IMAGE_URI = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+=*$/;
+  const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+
+  function profileToken(req) {
+    if (isSupport(req.license.id)) return (process.env.CONTROL_BOT_TOKEN || '').trim();
+    return decryptToken(req.license.lic.tokenenc);
+  }
+
+  async function botCall(token, method, path, body) {
+    const r = await fetch(`${DISCORD_API}${path}`, {
+      method,
+      headers: { Authorization: `Bot ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) return data;
+    if (r.status === 401) throw httpError(502, 'the saved bot token no longer works');
+    if (r.status === 429) throw httpError(429, `discord is limiting changes, try again in ${Math.ceil(data.retry_after || 60)}s`);
+    // discord says which field it refused, e.g. a taken name or a bad image
+    const field = Object.values(data.errors || {})[0]?._errors?.[0]?.message;
+    throw httpError(400, (field || data.message || `discord refused the change (${r.status})`).toLowerCase());
+  }
+
+  const cdnImage = (kind, id, hash) =>
+    hash ? `https://cdn.discordapp.com/${kind}/${id}/${hash}.${hash.startsWith('a_') ? 'gif' : 'png'}?size=512` : null;
+
+  async function readProfile(token) {
+    const [me, appInfo] = await Promise.all([botCall(token, 'GET', '/users/@me'), botCall(token, 'GET', '/applications/@me')]);
+    return {
+      name: me.username,
+      avatarUrl: cdnImage('avatars', me.id, me.avatar),
+      bannerUrl: cdnImage('banners', me.id, me.banner),
+      about: appInfo.description || '',
+    };
+  }
+
+  app.get('/api/servers/:id/profile', auth, serverAccess, needs('bot'), async (req, res) => {
+    try {
+      res.json(await readProfile(profileToken(req)));
+    } catch (err) {
+      res.status(err.status || 500).json({ error: err.status ? err.message : 'could not load the bot profile' });
+    }
+  });
+
+  // name, avatar, banner and about me. images come as data uris; null removes one
+  app.post('/api/servers/:id/profile', auth, serverAccess, needs('bot'), writable, async (req, res) => {
+    const { name, avatar, banner, about } = req.body || {};
+    const user = {};
+    if (name !== undefined) {
+      const n = typeof name === 'string' ? name.trim() : '';
+      if (n.length < 2 || n.length > 32) return res.status(400).json({ error: 'the name must be 2 to 32 characters' });
+      user.username = n;
+    }
+    for (const [key, value] of [['avatar', avatar], ['banner', banner]]) {
+      if (value === undefined) continue;
+      if (value === null) { user[key] = null; continue; }
+      if (typeof value !== 'string' || !IMAGE_URI.test(value)) return res.status(400).json({ error: `the ${key} must be a png, jpg, gif or webp image` });
+      if ((value.length - value.indexOf(',') - 1) * 0.75 > MAX_IMAGE_BYTES) return res.status(400).json({ error: `the ${key} must be under 8mb` });
+      user[key] = value;
+    }
+    if (about !== undefined && (typeof about !== 'string' || about.length > 400)) return res.status(400).json({ error: 'the about me must be up to 400 characters' });
+    if (!Object.keys(user).length && about === undefined) return res.status(400).json({ error: 'nothing to change' });
+
+    try {
+      const token = profileToken(req);
+      if (Object.keys(user).length) await botCall(token, 'PATCH', '/users/@me', user);
+      if (about !== undefined) await botCall(token, 'PATCH', '/applications/@me', { description: about.trim() });
+      const changed = [...Object.keys(user).map((k) => (k === 'username' ? 'name' : k)), ...(about !== undefined ? ['about me'] : [])];
+      logAction(req.license.id, req, 'bot profile changed', changed.join(', '));
+      res.json(await readProfile(token));
+    } catch (err) {
+      if (!err.status) console.error('[dashboard] profile error:', err.message);
+      res.status(err.status || 500).json({ error: err.status ? err.message : 'could not change the bot profile' });
     }
   });
 
