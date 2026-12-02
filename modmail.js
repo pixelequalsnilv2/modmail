@@ -375,6 +375,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
       GatewayIntentBits.GuildMembers,
       GatewayIntentBits.GuildMessageReactions,
       GatewayIntentBits.DirectMessageReactions,
+      GatewayIntentBits.DirectMessageTyping,
     ],
     // GuildMember: discord.js drops member-leave events for uncached members without it (everyone after a restart)
     partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User, Partials.GuildMember],
@@ -2732,6 +2733,23 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     }
   };
 
+  // a user typing in dms shows the bot typing in their ticket. discord sends this about every 10s while they type,
+  // and the bot's typing ends 10s after the last one, so it stops shortly after they stop.
+  // only the open ticket cache is checked, so typing from users without a ticket never touches the database
+  const onTypingStart = async (typing) => {
+    try {
+      if (stopped || typing.inGuild() || typing.user?.bot) return;
+      const channelId = activetickets.get(typing.user.id);
+      if (!channelId) return;
+      const settings = await getsettings();
+      if (settings.typing !== 'on') return;
+      const channel = client.guilds.cache.get(guildId)?.channels.cache.get(channelId);
+      if (channel) await channel.sendTyping().catch(() => null);
+    } catch (err) {
+      console.error(`[${guildId}] typing error:`, err);
+    }
+  };
+
   // tells staff in the ticket when its user leaves the server (the support bot sees every server, so check the id)
   const onMemberRemove = async (member) => {
     try {
@@ -2755,6 +2773,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   client.on(Events.MessageReactionAdd, onReactionAdd);
   client.on(Events.MessageReactionRemove, onReactionRemove);
   client.on(Events.GuildMemberAdd, onMemberAdd);
+  client.on(Events.TypingStart, onTypingStart);
   client.on(Events.GuildMemberRemove, onMemberRemove);
   client.on('error', onClientError);
 
@@ -2799,6 +2818,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     client.off(Events.MessageReactionAdd, onReactionAdd);
     client.off(Events.MessageReactionRemove, onReactionRemove);
     client.off(Events.GuildMemberAdd, onMemberAdd);
+    client.off(Events.TypingStart, onTypingStart);
     client.off(Events.GuildMemberRemove, onMemberRemove);
     client.off('error', onClientError);
     clearInterval(autoclosetimer);

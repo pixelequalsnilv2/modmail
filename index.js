@@ -128,6 +128,7 @@ const control = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.DirectMessages,
+    GatewayIntentBits.DirectMessageTyping, // the main server's ticket typing indicator
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildMembers,
   ],
