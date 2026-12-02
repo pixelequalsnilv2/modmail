@@ -109,6 +109,7 @@ const defaultsettings = {
   minaccountage: 0,
   minservertime: 0,
   requiredroles: [],
+  joinping: [], // channel ids where new members are pinged, then the ping is deleted
   confirmticket: 'off',
   confirmmessage: 'you are about to open a ticket with the staff team. do you want to continue?',
   autoclose: 0, // seconds with no user message or staff reply before a ticket closes itself
@@ -1323,6 +1324,36 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
         return true;
       }
 
+      if (sub === 'joinping') {
+        const input = args[1];
+        const channels = [...(settings.joinping || [])];
+        if (!input) {
+          const list = channels.length ? channels.map((id) => `<#${id}>`).join(', ') : 'none';
+          await usage('config error', `join ping channels: ${list}.\nusage: \`${p}config joinping <#channel|channel_id|clear>\` (adds it, or removes it if it is already there)`);
+          return true;
+        }
+        if (input.toLowerCase() === 'clear') {
+          await savesettings({ joinping: [] });
+          await usage('configuration updated', 'join pings turned off.');
+          return true;
+        }
+        const channelId = input.replace(/[<#>]/g, '');
+        const channel = /^\d{17,20}$/.test(channelId) ? await message.guild.channels.fetch(channelId).catch(() => null) : null;
+        if (!channel?.isTextBased?.()) {
+          await usage('config error', 'that text channel was not found in this server.');
+          return true;
+        }
+        const index = channels.indexOf(channelId);
+        if (index > -1) channels.splice(index, 1);
+        else if (channels.length >= 10) {
+          await usage('config error', 'you can have up to 10 join ping channels.');
+          return true;
+        } else channels.push(channelId);
+        await savesettings({ joinping: channels });
+        await usage('configuration updated', index > -1 ? `new members are no longer pinged in <#${channelId}>.` : `new members are pinged in <#${channelId}>, then the ping is deleted.`);
+        return true;
+      }
+
       if (sub === 'confirm') {
         const choice = { on: 'on', enable: 'on', off: 'off', disable: 'off' }[args[1]?.toLowerCase()];
         if (!choice) {
@@ -1502,6 +1533,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
           `• \`${p}config accountage <time|off>\` (minimum account age to open a ticket)\n` +
           `• \`${p}config servertime <time|off>\` (minimum time in the server to open a ticket)\n` +
           `• \`${p}config requiredrole <&role|role_id|clear>\`\n` +
+          `• \`${p}config joinping <#channel|channel_id|clear>\` (ping new members, then delete it)\n` +
           `• \`${p}config confirm <on|off>\` (ask before a ticket opens)\n` +
           `• \`${p}config autoclose <time|off>\`\n` +
           `• \`${p}config imagelog <#channel>\`\n` +
@@ -2684,6 +2716,22 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
 
   const onClientError = (err) => console.error(`[${guildId}] client error:`, err);
 
+  // pings a new member in each join ping channel and deletes it a second later, so they get a notification there
+  const onMemberAdd = async (member) => {
+    try {
+      if (stopped || member.guild?.id !== guildId || member.user?.bot) return;
+      const settings = await getsettings();
+      for (const channelId of (settings.joinping || []).slice(0, 10)) {
+        const channel = member.guild.channels.cache.get(channelId) || (await member.guild.channels.fetch(channelId).catch(() => null));
+        if (!channel?.isTextBased?.()) continue;
+        const ping = await channel.send({ content: `<@${member.id}>`, allowedMentions: { users: [member.id] } }).catch(() => null);
+        if (ping) setTimeout(() => ping.delete().catch(() => null), 1000);
+      }
+    } catch (err) {
+      console.error(`[${guildId}] member join error:`, err);
+    }
+  };
+
   // tells staff in the ticket when its user leaves the server (the support bot sees every server, so check the id)
   const onMemberRemove = async (member) => {
     try {
@@ -2706,6 +2754,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
   client.on(Events.InteractionCreate, onInteractionCreate);
   client.on(Events.MessageReactionAdd, onReactionAdd);
   client.on(Events.MessageReactionRemove, onReactionRemove);
+  client.on(Events.GuildMemberAdd, onMemberAdd);
   client.on(Events.GuildMemberRemove, onMemberRemove);
   client.on('error', onClientError);
 
@@ -2749,6 +2798,7 @@ function createModmailInstance({ db, guildId, client: externalClient = null }) {
     client.off(Events.InteractionCreate, onInteractionCreate);
     client.off(Events.MessageReactionAdd, onReactionAdd);
     client.off(Events.MessageReactionRemove, onReactionRemove);
+    client.off(Events.GuildMemberAdd, onMemberAdd);
     client.off(Events.GuildMemberRemove, onMemberRemove);
     client.off('error', onClientError);
     clearInterval(autoclosetimer);

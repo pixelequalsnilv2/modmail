@@ -55,6 +55,7 @@ const DEFAULTS = {
   minaccountage: 0,
   minservertime: 0,
   requiredroles: [],
+  joinping: [],
   confirmticket: 'off',
   confirmmessage: 'you are about to open a ticket with the staff team. do you want to continue?',
   autoclose: 0,
@@ -104,6 +105,7 @@ const SETTINGS_FIELDS = {
   minaccountage: { type: 'seconds' },
   minservertime: { type: 'seconds' },
   requiredroles: { type: 'idlist', max: 25 },
+  joinping: { type: 'idlist', max: 10 },
   confirmticket: { type: 'enum', values: ['on', 'off'] },
   confirmmessage: { type: 'text', max: 2000, allowSpaces: true },
   autoclose: { type: 'seconds' },
@@ -204,7 +206,6 @@ function startDashboardApi({ db, running, support = null, port }) {
   }
 
   const listenPort = port || Number(process.env.DASHBOARD_PORT) || 3001;
-  // sites allowed to call this api (set DASHBOARD_ORIGIN in .env, comma separated, e.g. https://modmail.online)
   const origins = (process.env.DASHBOARD_ORIGIN || 'http://localhost:5173')
     .split(',')
     .map((s) => s.trim().replace(/\/+$/, ''))
@@ -223,7 +224,6 @@ function startDashboardApi({ db, running, support = null, port }) {
     })
   );
 
-  // the api only listens on this machine, so every visitor arrives through the cloudflare tunnel
   function clientIp(req) {
     const socketIp = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
     const local = socketIp === '127.0.0.1' || socketIp === '::1';
@@ -231,8 +231,6 @@ function startDashboardApi({ db, running, support = null, port }) {
   }
 
   const ipLimited = makeLimiter(240, 60 * 1000);
-  // logins discord has to check. a real visitor needs about one a minute, and every bot shares this ip,
-  // so a flood of fake tokens must never reach discord.
   const loginLookupLimited = makeLimiter(30, 60 * 1000);
 
   app.use((req, res, next) => {
@@ -246,10 +244,8 @@ function startDashboardApi({ db, running, support = null, port }) {
     next();
   });
 
-  // stripe signs the exact bytes it sends, so this one route has to run before the body is parsed
   app.post('/api/stripe/webhook', express.raw({ type: () => true, limit: '256kb' }), (req, res) => handleStripeEvent(req, res));
 
-  // the bot profile route carries an avatar and a banner as base64, everything else stays small
   const smallJson = express.json({ limit: '16kb' });
   const imageJson = express.json({ limit: '24mb' });
   app.use((req, res, next) => (/^\/api\/servers\/\d+\/profile$/.test(req.path) ? imageJson : smallJson)(req, res, next));
