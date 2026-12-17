@@ -1,8 +1,8 @@
 # Modmail
 
-A Discord modmail bot. When a member DMs the bot, it opens a private ticket channel in the server, and staff reply from there. A web dashboard manages the bot, and it is sold by licence at [modmail.online](https://modmail.online).
+A Discord modmail bot. When a member DMs the bot, it opens a private ticket channel in the server, and staff reply from there. A web dashboard manages the bot, and it is available at [modmail.online](https://modmail.online).
 
-One process runs many bots. Each licensed server gets its own bot, running on that customer's own token, and a control bot manages the licences.
+One process runs many bots. Each server gets its own bot, running on that server's own token, and a control bot manages them.
 
 ## Features
 
@@ -26,12 +26,12 @@ One process runs many bots. Each licensed server gets its own bot, running on th
 - An Express API behind a Cloudflare tunnel that serves the website's dashboard
 - Every `?config` option can also be set from the dashboard
 - Bot profile editing: name, avatar, banner and about me
-- Server managers can transfer a licence or change the bot token
+- Server managers can move the bot to another server or change the bot token
 
-**Licensing and payments**
+**Access and payments**
 - Control bot slash commands: `/whitelist`, `/extend`, `/unwhitelist`, `/blacklist`, `/unblacklist`, `/licenses`
 - Stripe checkout in GBP, with discount codes and refunds; test and live orders are kept apart
-- Licences are cancelled automatically when a payment is disputed
+- Access is removed automatically when a payment is disputed
 - Renewal and expiry notices sent to customers
 - Owner stats: revenue, users and top customers
 - Outage monitoring for tenant bots
@@ -42,7 +42,7 @@ Node.js, [discord.js](https://discord.js.org) v14, Express 5, Firebase Admin (Fi
 
 | File | Purpose |
 | --- | --- |
-| `index.js` | Entry point: control bot, licences, starts each tenant bot |
+| `index.js` | Entry point: control bot, server access, starts each tenant bot |
 | `modmail.js` | The modmail bot itself: tickets, commands, config |
 | `dashboard-api.js` | REST API for the web dashboard |
 | `stripe.js` | Checkout, refunds and dispute handling |
@@ -92,7 +92,7 @@ ANTHROPIC_API_KEY=
 GEMINI_API_KEY=
 AI_DAILY_LIMIT=
 
-# Licence notices (optional)
+# Renewal and expiry notices (optional)
 RENEW_MESSAGE=
 EXPIRED_MESSAGE=
 
