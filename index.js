@@ -23,8 +23,13 @@ const { renewalNotice, expiredNotice } = require('./license-notices');
 const metrics = require('./metrics');
 const { createOutageMonitor } = require('./outage-monitor');
 
-const serviceAccount = require('./serviceaccountkey.json');
-initializeApp({ credential: cert(serviceAccount) });
+initializeApp({
+  credential: cert({
+    projectId: process.env.FIREBASE_PROJECT_ID,
+    clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
+    privateKey: (process.env.FIREBASE_PRIVATE_KEY || '').replace(/\\n/g, '\n'),
+  }),
+});
 const db = getFirestore();
 
 const OWNER_IDS = new Set((process.env.OWNER_IDS || '').split(',').map((s) => s.trim()).filter(Boolean));
